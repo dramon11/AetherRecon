@@ -11,7 +11,7 @@ not_found_handling = "single-page-application"
 [[d1_databases]]
 binding = "DB"
 database_name = "aetherrecon-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "7406eaef-42b7-4bc8-b0ce-c209dc405686"
 migrations_dir = "migrations"
 
 [vars]
