@@ -1,0 +1,6 @@
+{
+  "name": "AetherRecon",
+  "description": "Inteligencia de superficie de ataque externa (EASM), evaluación de terceros (TPRM), correlación de amenazas y telemetría.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

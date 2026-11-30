@@ -1,0 +1,2060 @@
+import type {
+  AssetType,
+  BgpNetflowInfo,
+  BreachInfo,
+  CorrelatedIOC,
+  CveDetailResponse,
+  CveRiskEnrichment,
+  DnsblHit,
+  DnsInfo,
+  GeoAsnInfo,
+  HttpSecurityAudit,
+  NetFlowAnalysisResponse,
+  NetFlowAnomaly,
+  PortExposure,
+  RdapDomainInfo,
+  ReconPayload,
+  RiskFactorBreakdown,
+  RiskGrade,
+  SeverityLevel,
+  ShodanInfo,
+  SslTlsInfo,
+  SubdomainEntry,
+  ThreatVerdict,
+} from '../shared/types.ts';
+import type { WorkerEnv } from './types.ts';
+import {
+  countryCodeToFlag,
+  CVE_REGEX,
+  isPrivateOrReservedIp,
+  isPrivateOrReservedIpv4,
+  isValidIpv4,
+} from './validation.ts';
+import {
+  fetchWithTimeout,
+  getThreatFeedIndex,
+  queryExternalThreatApis,
+} from './threatFeeds.ts';
+import {
+  buildComplianceMapping,
+  enrichCvesWithKevAndEpss,
+  fetchHttpSecurityAudit,
+  fetchRdapAndDnssec,
+} from './enterpriseOsint.ts';
+
+// Port risk classification catalog
+const PORT_CATALOG: Record<number, { service: string; risk: SeverityLevel; note: string }> = {
+  21: { service: 'FTP', risk: 'Alto', note: 'Transferencia en texto plano expuesta' },
+  22: { service: 'SSH', risk: 'Medio', note: 'Acceso administrativo remoto; validar endurecimiento y MFA' },
+  23: { service: 'Telnet', risk: 'Crítico', note: 'Protocolo inseguro sin cifrado expuesto a Internet' },
+  25: { service: 'SMTP', risk: 'Medio', note: 'Servicio de correo saliente/entrante; revisar open relay' },
+  53: { service: 'DNS', risk: 'Medio', note: 'Verificar protección contra amplificación y transferencia de zona' },
+  80: { service: 'HTTP', risk: 'Bajo', note: 'Tráfico web sin cifrar; asegurar redirección forzosa a HTTPS' },
+  110: { service: 'POP3', risk: 'Alto', note: 'Correo en texto plano' },
+  135: { service: 'MSRPC', risk: 'Crítico', note: 'RPC de Windows expuesto públicamente' },
+  139: { service: 'NetBIOS', risk: 'Crítico', note: 'Compartición de red Windows expuesta' },
+  143: { service: 'IMAP', risk: 'Medio', note: 'Verificar uso obligatorio de STARTTLS/IMAPS' },
+  161: { service: 'SNMP', risk: 'Alto', note: 'Riesgo de enumeración y amplificación UDP' },
+  389: { service: 'LDAP', risk: 'Crítico', note: 'Servicio de directorio expuesto sin TLS' },
+  443: { service: 'HTTPS', risk: 'Info', note: 'Tráfico web cifrado TLS' },
+  445: { service: 'SMB', risk: 'Crítico', note: 'Vector crítico de ransomware y movimiento lateral (EternalBlue/SMB)' },
+  1433: { service: 'MSSQL', risk: 'Crítico', note: 'Base de datos Microsoft SQL expuesta a Internet' },
+  1521: { service: 'Oracle DB', risk: 'Crítico', note: 'Base de datos Oracle expuesta directamente' },
+  2375: { service: 'Docker API', risk: 'Crítico', note: 'Daemon Docker sin TLS expuesto (ejecución remota total)' },
+  3306: { service: 'MySQL', risk: 'Crítico', note: 'Base de datos MySQL expuesta públicamente' },
+  3389: { service: 'RDP', risk: 'Crítico', note: 'Escritorio remoto Windows expuesto (alto riesgo de fuerza bruta/ransomware)' },
+  5432: { service: 'PostgreSQL', risk: 'Crítico', note: 'Base de datos PostgreSQL expuesta públicamente' },
+  5900: { service: 'VNC', risk: 'Crítico', note: 'Control remoto gráfico expuesto' },
+  6379: { service: 'Redis', risk: 'Crítico', note: 'Almacén en memoria frecuentemente sin autenticación' },
+  8080: { service: 'HTTP-Alt', risk: 'Medio', note: 'Servicio web alternativo o panel de administración' },
+  8443: { service: 'HTTPS-Alt', risk: 'Bajo', note: 'Servicio HTTPS alternativo o consola administrativa' },
+  9200: { service: 'Elasticsearch', risk: 'Crítico', note: 'Motor de búsqueda/logs expuesto (fuga de datos)' },
+  11211: { service: 'Memcached', risk: 'Crítico', note: 'Caché expuesta (fuga de datos y amplificación DDoS)' },
+  27017: { service: 'MongoDB', risk: 'Crítico', note: 'Base de datos NoSQL expuesta públicamente' },
+};
+
+const SENSITIVE_PORTS = new Set([21, 23, 135, 139, 389, 445, 1433, 1521, 2375, 3306, 3389, 5432, 5900, 6379, 9200, 11211, 27017]);
+
+const TAKEOVER_FINGERPRINTS: Array<{ provider: string; patterns: string[] }> = [
+  { provider: 'GitHub Pages', patterns: ['.github.io'] },
+  { provider: 'Heroku', patterns: ['.herokuapp.com', '.herokudns.com'] },
+  { provider: 'AWS S3', patterns: ['.s3.amazonaws.com', '.s3-website'] },
+  { provider: 'Microsoft Azure', patterns: ['.azurewebsites.net', '.cloudapp.azure.com', '.blob.core.windows.net', '.trafficmanager.net'] },
+  { provider: 'Shopify', patterns: ['shops.myshopify.com'] },
+  { provider: 'Fastly', patterns: ['.fastly.net'] },
+  { provider: 'Netlify', patterns: ['.netlify.app', '.netlify.com'] },
+  { provider: 'Vercel', patterns: ['cname.vercel-dns.com', '.vercel.app'] },
+  { provider: 'Pantheon', patterns: ['.pantheonsite.io'] },
+  { provider: 'Zendesk', patterns: ['.zendesk.com'] },
+  { provider: 'Surge.sh', patterns: ['na-west1.surge.sh', '.surge.sh'] },
+  { provider: 'Ghost', patterns: ['.ghost.io'] },
+  { provider: 'Bitbucket', patterns: ['bitbucket.io'] },
+  { provider: 'Unbounce', patterns: ['unbouncepages.com'] },
+  { provider: 'WP Engine', patterns: ['.wpengine.com'] },
+];
+
+async function queryDoh(name: string, type: string): Promise<{ status: number; answers: Array<{ data: string; type: number }> }> {
+  const urls = [
+    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
+    `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetchWithTimeout(url, { headers: { Accept: 'application/dns-json' } }, 4500);
+      if (!res.ok) continue;
+      const json = (await res.json()) as {
+        Status?: number;
+        Answer?: Array<{ data?: string; type?: number }>;
+      };
+      return {
+        status: json.Status ?? 0,
+        answers: (json.Answer || [])
+          .filter((a) => typeof a.data === 'string')
+          .map((a) => ({ data: (a.data || '').replace(/^"|"$/g, '').replace(/\.$/, ''), type: a.type ?? 0 })),
+      };
+    } catch {
+      continue;
+    }
+  }
+  return { status: -1, answers: [] };
+}
+
+async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
+  const empty: GeoAsnInfo = {
+    ip,
+    countryCode: '',
+    countryName: 'Desconocido',
+    flag: '🌐',
+    city: 'Desconocida',
+    region: '',
+    isp: 'Desconocido',
+    org: 'Desconocida',
+    asn: 'N/D',
+    latitude: null,
+    longitude: null,
+    source: 'fallback',
+  };
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return empty;
+
+  // Primary: ipwho.is
+  try {
+    const res = await fetchWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`, {}, 5500);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        success?: boolean;
+        country_code?: string;
+        country?: string;
+        city?: string;
+        region?: string;
+        latitude?: number;
+        longitude?: number;
+        connection?: { asn?: number; org?: string; isp?: string };
+      };
+      if (data.success && data.country_code) {
+        const cc = data.country_code.toUpperCase();
+        return {
+          ip,
+          countryCode: cc,
+          countryName: data.country || cc,
+          flag: countryCodeToFlag(cc),
+          city: data.city || 'N/D',
+          region: data.region || '',
+          isp: data.connection?.isp || data.connection?.org || 'Desconocido',
+          org: data.connection?.org || data.connection?.isp || 'Desconocida',
+          asn: data.connection?.asn ? `AS${data.connection.asn}` : 'N/D',
+          latitude: typeof data.latitude === 'number' ? data.latitude : null,
+          longitude: typeof data.longitude === 'number' ? data.longitude : null,
+          source: 'ipwho.is',
+        };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // Fallback: ipinfo.io
+  try {
+    const res = await fetchWithTimeout(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, {}, 5500);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        country?: string;
+        city?: string;
+        region?: string;
+        org?: string;
+        loc?: string;
+      };
+      const cc = (data.country || '').toUpperCase();
+      const [latStr, lonStr] = (data.loc || '').split(',');
+      const orgParts = (data.org || '').split(' ');
+      const asn = orgParts[0]?.startsWith('AS') ? orgParts[0] : 'N/D';
+      const orgName = asn !== 'N/D' ? orgParts.slice(1).join(' ') : data.org || 'Desconocida';
+      return {
+        ip,
+        countryCode: cc,
+        countryName: cc || 'Desconocido',
+        flag: countryCodeToFlag(cc),
+        city: data.city || 'N/D',
+        region: data.region || '',
+        isp: orgName || 'Desconocido',
+        org: orgName || 'Desconocida',
+        asn,
+        latitude: latStr ? Number(latStr) : null,
+        longitude: lonStr ? Number(lonStr) : null,
+        source: 'ipinfo.io',
+      };
+    }
+  } catch {
+    // Return empty fallback
+  }
+
+  return empty;
+}
+
+async function fetchShodanInternetDb(ip: string): Promise<ShodanInfo> {
+  const fallback: ShodanInfo = {
+    ip,
+    ports: [],
+    hostnames: [],
+    tags: [],
+    cpes: [],
+    vulns: [],
+    available: false,
+  };
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return fallback;
+
+  try {
+    const res = await fetchWithTimeout(`https://internetdb.shodan.io/${encodeURIComponent(ip)}`, {}, 6000);
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as {
+      ports?: number[];
+      hostnames?: string[];
+      tags?: string[];
+      cpes?: string[];
+      vulns?: string[];
+    };
+    const ports: PortExposure[] = (data.ports || []).map((p) => {
+      const info = PORT_CATALOG[p];
+      if (info) return { port: p, ...info };
+      return {
+        port: p,
+        service: `Puerto ${p}`,
+        risk: p < 1024 ? 'Medio' : 'Bajo',
+        note: 'Servicio expuesto detectado vía Shodan InternetDB',
+      };
+    });
+    return {
+      ip,
+      ports,
+      hostnames: data.hostnames || [],
+      tags: data.tags || [],
+      cpes: data.cpes || [],
+      vulns: (data.vulns || []).filter((v) => CVE_REGEX.test(v)),
+      available: true,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+async function fetchDnsAndEmail(domain: string): Promise<DnsInfo> {
+  const [aRes, aaaaRes, mxRes, txtRes, nsRes, cnameRes, caaRes, dmarcRes] = await Promise.all([
+    queryDoh(domain, 'A'),
+    queryDoh(domain, 'AAAA'),
+    queryDoh(domain, 'MX'),
+    queryDoh(domain, 'TXT'),
+    queryDoh(domain, 'NS'),
+    queryDoh(domain, 'CNAME'),
+    queryDoh(domain, 'CAA'),
+    queryDoh(`_dmarc.${domain}`, 'TXT'),
+  ]);
+
+  const a = aRes.answers.map((x) => x.data).filter(isValidIpv4);
+  const aaaa = aaaaRes.answers.map((x) => x.data);
+  const mx = mxRes.answers.map((x) => x.data);
+  const txt = txtRes.answers.map((x) => x.data);
+  const ns = nsRes.answers.map((x) => x.data);
+  const cname = cnameRes.answers.map((x) => x.data);
+  const caa = caaRes.answers.map((x) => x.data);
+
+  // SPF analysis
+  const spfRecord = txt.find((t) => t.toLowerCase().includes('v=spf1')) || null;
+  let spfPolicy: DnsInfo['emailSecurity']['spf']['policy'] = 'missing';
+  let spfScore = 0;
+  if (spfRecord) {
+    const low = spfRecord.toLowerCase();
+    if (low.includes('-all')) {
+      spfPolicy = 'strict';
+      spfScore = 100;
+    } else if (low.includes('~all')) {
+      spfPolicy = 'softfail';
+      spfScore = 75;
+    } else if (low.includes('?all')) {
+      spfPolicy = 'neutral';
+      spfScore = 40;
+    } else if (low.includes('+all')) {
+      spfPolicy = 'permissive';
+      spfScore = 15;
+    } else {
+      spfPolicy = 'neutral';
+      spfScore = 50;
+    }
+  }
+
+  // DMARC analysis
+  const dmarcRecord = dmarcRes.answers.map((x) => x.data).find((t) => t.toLowerCase().includes('v=dmarc1')) || null;
+  let dmarcPolicy: DnsInfo['emailSecurity']['dmarc']['policy'] = 'missing';
+  let dmarcScore = 0;
+  let dmarcRua: string | null = null;
+  if (dmarcRecord) {
+    const pMatch = /p=(reject|quarantine|none)/i.exec(dmarcRecord);
+    const ruaMatch = /rua=([^;\s]+)/i.exec(dmarcRecord);
+    dmarcRua = ruaMatch ? ruaMatch[1] : null;
+    const pol = pMatch?.[1]?.toLowerCase();
+    if (pol === 'reject') {
+      dmarcPolicy = 'reject';
+      dmarcScore = 100;
+    } else if (pol === 'quarantine') {
+      dmarcPolicy = 'quarantine';
+      dmarcScore = 80;
+    } else {
+      dmarcPolicy = 'none';
+      dmarcScore = 40;
+    }
+  }
+
+  // DKIM selector probing (common enterprise selectors)
+  const selectors = ['default', 'google', 'selector1', 'selector2', 'k1', 's1', 'dkim', 'mail'];
+  const dkimChecks = await Promise.all(
+    selectors.map(async (sel) => {
+      const r = await queryDoh(`${sel}._domainkey.${domain}`, 'TXT');
+      const hasKey = r.answers.some(
+        (ans) => ans.data.toLowerCase().includes('v=dkim1') || ans.data.toLowerCase().includes('p=')
+      );
+      return hasKey ? sel : null;
+    })
+  );
+  const selectorsFound = dkimChecks.filter((s): s is string => Boolean(s));
+
+  return {
+    a,
+    aaaa,
+    mx,
+    txt,
+    ns,
+    cname,
+    caa,
+    hasDnssecOrCaa: caa.length > 0,
+    emailSecurity: {
+      spf: { present: Boolean(spfRecord), record: spfRecord, policy: spfPolicy, score: spfScore },
+      dkim: {
+        present: selectorsFound.length > 0,
+        selectorsFound,
+        score: selectorsFound.length > 0 ? 100 : 30,
+      },
+      dmarc: {
+        present: Boolean(dmarcRecord),
+        record: dmarcRecord,
+        policy: dmarcPolicy,
+        rua: dmarcRua,
+        score: dmarcScore,
+      },
+    },
+  };
+}
+
+const MAX_SUBDOMAINS = 500;
+const MULTI_PART_TLDS = new Set([
+  'co.uk', 'org.uk', 'gov.uk', 'ac.uk',
+  'com.do', 'org.do', 'gob.do', 'edu.do', 'net.do', 'sld.do',
+  'com.mx', 'org.mx', 'gob.mx', 'edu.mx',
+  'com.br', 'org.br', 'gov.br', 'net.br',
+  'com.ar', 'org.ar', 'gov.ar',
+  'com.co', 'org.co', 'gov.co',
+  'com.es', 'org.es', 'gob.es',
+  'com.au', 'net.au', 'org.au', 'gov.au',
+  'co.jp', 'ne.jp', 'or.jp', 'go.jp',
+  'com.pe', 'com.cl', 'com.ve', 'com.uy', 'com.ec', 'com.gt', 'com.pa', 'com.pr',
+  'co.nz', 'co.za', 'co.in', 'com.sg', 'com.hk', 'com.tw',
+]);
+
+const GENERIC_INFRA_APEX = new Set([
+  'amazonaws.com',
+  'googleusercontent.com',
+  '1e100.net',
+  'cloudfront.net',
+  'akamaitechnologies.com',
+  'akamaiedge.net',
+  'edgekey.net',
+  'edgesuite.net',
+  'cloudflare.net',
+  'fastly.net',
+  'cloudapp.net',
+  'azurewebsites.net',
+  'trafficmanager.net',
+  'linodeusercontent.com',
+  'vultrusercontent.com',
+  'digitalocean.com',
+  'your-server.de',
+  'ovh.net',
+  'in-addr.arpa',
+  'ip6.arpa',
+]);
+
+function normalizeHostname(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^\*\./, '')
+    .replace(/\.$/, '');
+}
+
+function isValidPublicHostname(host: string): boolean {
+  if (!host || host.length > 253 || !host.includes('.')) return false;
+  if (isValidIpv4(host)) return false;
+  if (host.endsWith('.arpa') || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan')) {
+    return false;
+  }
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host);
+}
+
+function extractApexDomain(hostname: string): string | null {
+  const clean = normalizeHostname(hostname);
+  if (!isValidPublicHostname(clean)) return null;
+  const parts = clean.split('.');
+  if (parts.length < 2) return null;
+  const lastTwo = parts.slice(-2).join('.');
+  const apex = MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3 ? parts.slice(-3).join('.') : lastTwo;
+  if (GENERIC_INFRA_APEX.has(apex) || GENERIC_INFRA_APEX.has(lastTwo)) return null;
+  return apex;
+}
+
+async function fetchIpReverseHostnames(
+  ip: string,
+  shodanHostnames: string[],
+  env: WorkerEnv
+): Promise<Map<string, SubdomainEntry['source']>> {
+  const hostMap = new Map<string, SubdomainEntry['source']>();
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return hostMap;
+
+  const addHost = (raw: string, source: SubdomainEntry['source']) => {
+    const h = normalizeHostname(raw);
+    if (isValidPublicHostname(h) && !hostMap.has(h) && hostMap.size < MAX_SUBDOMAINS) {
+      hostMap.set(h, source);
+    }
+  };
+
+  // 1. Shodan InternetDB hostnames (already fetched)
+  for (const h of shodanHostnames) {
+    addHost(h, 'Shodan InternetDB');
+  }
+
+  const reversedArpa = `${ip.split('.').reverse().join('.')}.in-addr.arpa`;
+
+  // 2. Parallel passive reverse lookups: PTR (DoH), HackerTarget Reverse IP, OTX Passive DNS, crt.sh IP SANs
+  const [ptrRes, reverseIpHosts, otxHosts, crtIpHosts] = await Promise.all([
+    queryDoh(reversedArpa, 'PTR').catch(() => ({ status: -1, answers: [] })),
+    (async (): Promise<string[]> => {
+      try {
+        const res = await fetchWithTimeout(
+          `https://api.hackertarget.com/reverseiplookup/?q=${encodeURIComponent(ip)}`,
+          {},
+          6500
+        );
+        if (!res.ok) return [];
+        const txt = await res.text();
+        const lower = txt.toLowerCase();
+        if (
+          lower.includes('api count exceeded') ||
+          lower.includes('no dns a records found') ||
+          lower.includes('error check your search')
+        ) {
+          return [];
+        }
+        return txt.split('\n').map((l) => l.trim()).filter(Boolean);
+      } catch {
+        return [];
+      }
+    })(),
+    (async (): Promise<string[]> => {
+      try {
+        const headers: Record<string, string> = {};
+        if (env.OTX_API_KEY) headers['X-OTX-API-KEY'] = env.OTX_API_KEY;
+        const res = await fetchWithTimeout(
+          `https://otx.alienvault.com/api/v1/indicators/IPv4/${encodeURIComponent(ip)}/passive_dns`,
+          { headers },
+          6000
+        );
+        if (!res.ok) return [];
+        const data = (await res.json()) as {
+          passive_dns?: Array<{ hostname?: string; record_type?: string }>;
+        };
+        return (data.passive_dns || [])
+          .map((item) => item.hostname || '')
+          .filter(Boolean);
+      } catch {
+        return [];
+      }
+    })(),
+    (async (): Promise<string[]> => {
+      try {
+        const res = await fetchWithTimeout(
+          `https://crt.sh/?q=${encodeURIComponent(ip)}&output=json`,
+          {},
+          6500
+        );
+        if (!res.ok) return [];
+        const entries = (await res.json()) as Array<{ name_value?: string }>;
+        if (!Array.isArray(entries)) return [];
+        const names: string[] = [];
+        for (const item of entries) {
+          for (const raw of (item.name_value || '').split('\n')) {
+            if (raw.trim()) names.push(raw);
+          }
+        }
+        return names;
+      } catch {
+        return [];
+      }
+    })(),
+  ]);
+
+  for (const ans of ptrRes.answers) {
+    addHost(ans.data, 'Reverse DNS (PTR)');
+  }
+  for (const h of reverseIpHosts) {
+    addHost(h, 'Reverse IP');
+  }
+  for (const h of otxHosts) {
+    addHost(h, 'OTX Passive DNS');
+  }
+  for (const h of crtIpHosts) {
+    addHost(h, 'crt.sh');
+  }
+
+  return hostMap;
+}
+
+async function fetchDomainCrtAndHackerTarget(domain: string): Promise<{
+  hosts: Array<[string, 'crt.sh' | 'HackerTarget']>;
+  ctCertCount: number;
+  latestIssuer: string | null;
+  notBefore: string | null;
+  notAfter: string | null;
+}> {
+  const subMap = new Map<string, 'crt.sh' | 'HackerTarget'>();
+  let ctCertCount = 0;
+  let latestIssuer: string | null = null;
+  let notBefore: string | null = null;
+  let notAfter: string | null = null;
+
+  // Run crt.sh and HackerTarget hostsearch in parallel for maximum subdomain coverage
+  const [crtResult, htResult] = await Promise.all([
+    (async () => {
+      try {
+        const res = await fetchWithTimeout(
+          `https://crt.sh/?q=${encodeURIComponent(`%.${domain}`)}&output=json`,
+          {},
+          8000
+        );
+        if (!res.ok) return null;
+        const entries = (await res.json()) as Array<{
+          name_value?: string;
+          issuer_name?: string;
+          not_before?: string;
+          not_after?: string;
+        }>;
+        return Array.isArray(entries) ? entries : null;
+      } catch {
+        return null;
+      }
+    })(),
+    (async () => {
+      try {
+        const res = await fetchWithTimeout(
+          `https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(domain)}`,
+          {},
+          6500
+        );
+        if (!res.ok) return [] as string[];
+        const txt = await res.text();
+        const lower = txt.toLowerCase();
+        if (lower.includes('api count exceeded') || lower.includes('error')) return [] as string[];
+        return txt
+          .split('\n')
+          .map((line) => (line.split(',')[0] || '').trim().toLowerCase())
+          .filter(Boolean);
+      } catch {
+        return [] as string[];
+      }
+    })(),
+  ]);
+
+  if (crtResult) {
+    ctCertCount = crtResult.length;
+    const sorted = [...crtResult].sort((a, b) => (b.not_after || '').localeCompare(a.not_after || ''));
+    if (sorted[0]) {
+      latestIssuer = sorted[0].issuer_name || null;
+      notBefore = sorted[0].not_before || null;
+      notAfter = sorted[0].not_after || null;
+    }
+    for (const item of crtResult) {
+      const names = (item.name_value || '').split('\n');
+      for (const raw of names) {
+        const h = normalizeHostname(raw);
+        if (h && h !== domain && h.endsWith(`.${domain}`) && isValidPublicHostname(h)) {
+          if (!subMap.has(h) && subMap.size < MAX_SUBDOMAINS) {
+            subMap.set(h, 'crt.sh');
+          }
+        }
+      }
+    }
+  }
+
+  for (const raw of htResult) {
+    const h = normalizeHostname(raw);
+    if (h && h !== domain && h.endsWith(`.${domain}`) && isValidPublicHostname(h)) {
+      if (!subMap.has(h) && subMap.size < MAX_SUBDOMAINS) {
+        subMap.set(h, 'HackerTarget');
+      }
+    }
+  }
+
+  return {
+    hosts: Array.from(subMap.entries()),
+    ctCertCount,
+    latestIssuer,
+    notBefore,
+    notAfter,
+  };
+}
+
+async function probeSubdomainsList(
+  entries: Array<[string, SubdomainEntry['source']]>,
+  defaultIpForDirectSources?: string
+): Promise<SubdomainEntry[]> {
+  const directIpSources = new Set<SubdomainEntry['source']>([
+    'Shodan InternetDB',
+    'Reverse DNS (PTR)',
+    'Reverse IP',
+  ]);
+  const toProbe = entries.slice(0, 24);
+  const probed = await Promise.all(
+    toProbe.map(async ([hostname, source]): Promise<SubdomainEntry> => {
+      const [cnameRes, aRes] = await Promise.all([queryDoh(hostname, 'CNAME'), queryDoh(hostname, 'A')]);
+      const cname = cnameRes.answers[0]?.data?.toLowerCase() || null;
+      const resolvedIp =
+        aRes.answers.map((x) => x.data).find(isValidIpv4) ||
+        (defaultIpForDirectSources && directIpSources.has(source) ? defaultIpForDirectSources : null);
+      let takeoverRisk = false;
+      let takeoverProvider: string | null = null;
+
+      if (cname) {
+        for (const fp of TAKEOVER_FINGERPRINTS) {
+          if (fp.patterns.some((p) => cname.includes(p))) {
+            if (aRes.status === 3 || !resolvedIp) {
+              takeoverRisk = true;
+              takeoverProvider = fp.provider;
+            }
+            break;
+          }
+        }
+      }
+
+      return { hostname, source, cname, takeoverRisk, takeoverProvider, resolvedIp };
+    })
+  );
+
+  const rest: SubdomainEntry[] = entries.slice(24).map(([hostname, source]) => ({
+    hostname,
+    source,
+    cname: null,
+    takeoverRisk: false,
+    takeoverProvider: null,
+    resolvedIp: defaultIpForDirectSources && directIpSources.has(source) ? defaultIpForDirectSources : null,
+  }));
+
+  return [...probed, ...rest];
+}
+
+function buildSslInfo(
+  ctCertCount: number,
+  latestIssuer: string | null,
+  notBefore: string | null,
+  notAfter: string | null,
+  httpsReachable: boolean
+): SslTlsInfo {
+  let daysUntilExpiry: number | null = null;
+  let sslStatus: SslTlsInfo['status'] = 'Sin datos CT';
+  if (notAfter) {
+    const expTime = new Date(notAfter).getTime();
+    if (!Number.isNaN(expTime)) {
+      daysUntilExpiry = Math.round((expTime - Date.now()) / (1000 * 60 * 60 * 24));
+      if (daysUntilExpiry < 0) sslStatus = 'Expirado';
+      else if (daysUntilExpiry <= 30) sslStatus = 'Por vencer';
+      else sslStatus = 'Válido';
+    }
+  } else if (httpsReachable) {
+    sslStatus = 'Válido';
+  }
+  return {
+    ctCertCount,
+    latestIssuer,
+    notBefore,
+    notAfter,
+    daysUntilExpiry,
+    status: sslStatus,
+    httpsReachable,
+  };
+}
+
+async function fetchSubdomainsAndSslForDomain(
+  domain: string,
+  ipReverseMap?: Map<string, SubdomainEntry['source']>,
+  primaryIp?: string
+): Promise<{
+  subdomains: SubdomainEntry[];
+  ssl: SslTlsInfo;
+}> {
+  const [domEnum, httpsReachable] = await Promise.all([
+    fetchDomainCrtAndHackerTarget(domain),
+    (async () => {
+      try {
+        const head = await fetchWithTimeout(`https://${domain}`, { method: 'HEAD', redirect: 'manual' }, 4500);
+        return head.status > 0 && head.status < 600;
+      } catch {
+        return false;
+      }
+    })(),
+  ]);
+
+  const merged = new Map<string, SubdomainEntry['source']>();
+  for (const [host, src] of domEnum.hosts) {
+    if (!merged.has(host) && merged.size < MAX_SUBDOMAINS) {
+      merged.set(host, src);
+    }
+  }
+  if (ipReverseMap) {
+    for (const [host, src] of ipReverseMap.entries()) {
+      if (host !== domain && !merged.has(host) && merged.size < MAX_SUBDOMAINS) {
+        merged.set(host, src);
+      }
+    }
+  }
+
+  const subdomains = await probeSubdomainsList(Array.from(merged.entries()), primaryIp);
+  return {
+    subdomains,
+    ssl: buildSslInfo(
+      domEnum.ctCertCount,
+      domEnum.latestIssuer,
+      domEnum.notBefore,
+      domEnum.notAfter,
+      httpsReachable
+    ),
+  };
+}
+
+async function fetchSubdomainsAndSslForIp(
+  ip: string,
+  shodanHostnames: string[],
+  env: WorkerEnv
+): Promise<{
+  subdomains: SubdomainEntry[];
+  ssl: SslTlsInfo;
+}> {
+  const merged = await fetchIpReverseHostnames(ip, shodanHostnames, env);
+
+  // Extract distinct organization/apex domains hosted on this IP (skip generic cloud/ISP rDNS zones)
+  const apexDomains: string[] = [];
+  for (const host of merged.keys()) {
+    const apex = extractApexDomain(host);
+    if (apex && !apexDomains.includes(apex)) {
+      apexDomains.push(apex);
+      if (apexDomains.length >= 2) break;
+    }
+  }
+
+  let ctCertCount = 0;
+  let latestIssuer: string | null = null;
+  let notBefore: string | null = null;
+  let notAfter: string | null = null;
+  let httpsReachable = false;
+
+  // Expand all subdomains for discovered apex domains in parallel + check HTTPS reachability
+  const [domainExpansions, httpsCheck] = await Promise.all([
+    Promise.all(apexDomains.map((apex) => fetchDomainCrtAndHackerTarget(apex))),
+    (async () => {
+      const targetForHttps = apexDomains[0] || ip;
+      try {
+        const head = await fetchWithTimeout(`https://${targetForHttps}`, { method: 'HEAD', redirect: 'manual' }, 4000);
+        return head.status > 0 && head.status < 600;
+      } catch {
+        return false;
+      }
+    })(),
+  ]);
+
+  httpsReachable = httpsCheck;
+
+  for (const exp of domainExpansions) {
+    ctCertCount += exp.ctCertCount;
+    if (!notAfter && exp.notAfter) {
+      latestIssuer = exp.latestIssuer;
+      notBefore = exp.notBefore;
+      notAfter = exp.notAfter;
+    }
+    for (const [host, src] of exp.hosts) {
+      if (!merged.has(host) && merged.size < MAX_SUBDOMAINS) {
+        merged.set(host, src);
+      }
+    }
+  }
+
+  const subdomains = await probeSubdomainsList(Array.from(merged.entries()), ip);
+  return {
+    subdomains,
+    ssl: buildSslInfo(ctCertCount, latestIssuer, notBefore, notAfter, httpsReachable),
+  };
+}
+
+async function checkDnsbl(ip: string): Promise<DnsblHit[]> {
+  const providers = [
+    { provider: 'Spamhaus ZEN', zone: 'zen.spamhaus.org' },
+    { provider: 'SpamCop', zone: 'bl.spamcop.net' },
+    { provider: 'Barracuda BRBL', zone: 'b.barracudacentral.org' },
+  ];
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) {
+    return providers.map((p) => ({ ...p, listed: false, response: null }));
+  }
+
+  const reversed = ip.split('.').reverse().join('.');
+  return Promise.all(
+    providers.map(async (p) => {
+      const res = await queryDoh(`${reversed}.${p.zone}`, 'A');
+      const answer = res.answers[0]?.data || null;
+      // Spamhaus returns 127.255.255.x for query rate-limits/open resolver errors — ignore those false positives
+      const isValidListing =
+        Boolean(answer) &&
+        answer!.startsWith('127.') &&
+        !answer!.startsWith('127.255.255.');
+      return {
+        provider: p.provider,
+        zone: p.zone,
+        listed: isValidListing,
+        response: isValidListing ? answer : null,
+      };
+    })
+  );
+}
+
+async function fetchDataBreaches(domain: string | null, env: WorkerEnv): Promise<BreachInfo> {
+  if (!domain) {
+    return { source: 'Sin datos', breachCount: 0, breaches: [] };
+  }
+
+  // Primary: HIBP if API key configured
+  if (env.HIBP_API_KEY?.trim()) {
+    try {
+      const res = await fetchWithTimeout(
+        `https://haveibeenpwned.com/api/v3/breaches?domain=${encodeURIComponent(domain)}`,
+        {
+          headers: {
+            'hibp-api-key': env.HIBP_API_KEY.trim(),
+            'user-agent': 'AetherRecon-EASM',
+          },
+        },
+        6000
+      );
+      if (res.ok) {
+        const data = (await res.json()) as Array<{
+          Name?: string;
+          BreachDate?: string;
+          PwnCount?: number;
+          DataClasses?: string[];
+        }>;
+        const list = Array.isArray(data) ? data : [];
+        return {
+          source: 'HIBP',
+          breachCount: list.length,
+          breaches: list.slice(0, 15).map((b) => ({
+            name: b.Name || 'Breach',
+            date: b.BreachDate || null,
+            records: b.PwnCount ? b.PwnCount.toLocaleString('es-ES') : undefined,
+            dataClasses: b.DataClasses || [],
+          })),
+        };
+      }
+    } catch {
+      // Fallback to XposedOrNot
+    }
+  }
+
+  // Fallback: XposedOrNot free public breach catalog lookup by domain
+  try {
+    const res = await fetchWithTimeout(
+      `https://api.xposedornot.com/v1/breaches?domain=${encodeURIComponent(domain)}`,
+      {},
+      6000
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        exposedBreaches?: Array<{
+          breachID?: string;
+          breachedDate?: string;
+          exposedRecords?: number;
+          exposedData?: string[];
+        }>;
+      };
+      const list = data.exposedBreaches || [];
+      return {
+        source: 'XposedOrNot',
+        breachCount: list.length,
+        breaches: list.slice(0, 15).map((b) => ({
+          name: b.breachID || 'Filtración registrada',
+          date: b.breachedDate || null,
+          records: b.exposedRecords ? b.exposedRecords.toLocaleString('es-ES') : undefined,
+          dataClasses: b.exposedData || [],
+        })),
+      };
+    }
+  } catch {
+    // Ignore network error
+  }
+
+  return { source: 'XposedOrNot', breachCount: 0, breaches: [] };
+}
+
+async function fetchBgpMetadata(ip: string, isTorExit: boolean, threatFeedMatches: number): Promise<BgpNetflowInfo> {
+  const empty: BgpNetflowInfo = {
+    prefix: null,
+    asns: [],
+    holder: null,
+    upstreamNeighbors: [],
+    downstreamNeighbors: [],
+    isTorExit,
+    observedFlowsSummary: {
+      totalNeighbors: 0,
+      routedStatus: 'Sin datos BGP',
+      torDetected: isTorExit,
+      threatFeedMatches,
+    },
+  };
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return empty;
+
+  try {
+    const netRes = await fetchWithTimeout(
+      `https://stat.ripe.net/data/network-info/data.json?resource=${encodeURIComponent(ip)}`,
+      {},
+      6000
+    );
+    if (!netRes.ok) return empty;
+    const netJson = (await netRes.json()) as {
+      data?: { prefix?: string; asns?: string[] };
+    };
+    const prefix = netJson.data?.prefix || null;
+    const asns = (netJson.data?.asns || []).map((a) => (String(a).startsWith('AS') ? String(a) : `AS${a}`));
+    const primaryAsn = asns[0]?.replace(/^AS/i, '');
+
+    let holder: string | null = null;
+    const upstreamNeighbors: string[] = [];
+    const downstreamNeighbors: string[] = [];
+
+    if (prefix) {
+      try {
+        const ovRes = await fetchWithTimeout(
+          `https://stat.ripe.net/data/prefix-overview/data.json?resource=${encodeURIComponent(prefix)}`,
+          {},
+          5000
+        );
+        if (ovRes.ok) {
+          const ovJson = (await ovRes.json()) as {
+            data?: { asns?: Array<{ holder?: string }> };
+          };
+          holder = ovJson.data?.asns?.[0]?.holder || null;
+        }
+      } catch {
+        // optional
+      }
+    }
+
+    if (primaryAsn) {
+      try {
+        const nbRes = await fetchWithTimeout(
+          `https://stat.ripe.net/data/asn-neighbours/data.json?resource=${encodeURIComponent(primaryAsn)}`,
+          {},
+          5500
+        );
+        if (nbRes.ok) {
+          const nbJson = (await nbRes.json()) as {
+            data?: { neighbours?: Array<{ asn?: number; type?: string }> };
+          };
+          for (const nb of nbJson.data?.neighbours || []) {
+            if (!nb.asn) continue;
+            if (nb.type === 'left' && upstreamNeighbors.length < 12) {
+              upstreamNeighbors.push(`AS${nb.asn}`);
+            } else if (nb.type === 'right' && downstreamNeighbors.length < 12) {
+              downstreamNeighbors.push(`AS${nb.asn}`);
+            }
+          }
+        }
+      } catch {
+        // optional
+      }
+    }
+
+    return {
+      prefix,
+      asns,
+      holder,
+      upstreamNeighbors,
+      downstreamNeighbors,
+      isTorExit,
+      observedFlowsSummary: {
+        totalNeighbors: upstreamNeighbors.length + downstreamNeighbors.length,
+        routedStatus: prefix ? 'Anunciado en BGP Global' : 'No enrutado / Sin prefijo',
+        torDetected: isTorExit,
+        threatFeedMatches,
+      },
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function factorStatus(score: number): RiskFactorBreakdown['status'] {
+  if (score >= 85) return 'Óptimo';
+  if (score >= 65) return 'Moderado';
+  if (score >= 40) return 'Alto Riesgo';
+  return 'Crítico';
+}
+
+function computeRiskGrade(score: number): RiskGrade {
+  if (score >= 90) return 'A';
+  if (score >= 80) return 'B';
+  if (score >= 70) return 'C';
+  if (score >= 60) return 'D';
+  return 'F';
+}
+
+function calculateTenFactorScore(params: {
+  assetType: AssetType;
+  shodan: ShodanInfo;
+  ssl: SslTlsInfo;
+  dns: DnsInfo | null;
+  dnsbl: DnsblHit[];
+  subdomains: SubdomainEntry[];
+  breaches: BreachInfo;
+  iocs: CorrelatedIOC[];
+  compromisedIps: CorrelatedIOC[];
+  abuseConfidenceScore: number;
+  vtMaliciousCount: number;
+  isTorExit: boolean;
+  httpSecurity?: HttpSecurityAudit;
+  rdap?: RdapDomainInfo | null;
+  cveIntel?: CveRiskEnrichment[];
+}): { factors: RiskFactorBreakdown[]; riskScore: number; riskGrade: RiskGrade; threatVerdict: ThreatVerdict } {
+  const {
+    assetType,
+    shodan,
+    ssl,
+    dns,
+    dnsbl,
+    subdomains,
+    breaches,
+    iocs,
+    compromisedIps,
+    abuseConfidenceScore,
+    vtMaliciousCount,
+    isTorExit,
+    httpSecurity,
+    rdap,
+    cveIntel = [],
+  } = params;
+
+  const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
+
+  // 1. Exposición de puertos y servicios (weight 13%)
+  const critPorts = shodan.ports.filter((p) => p.risk === 'Crítico');
+  const highPorts = shodan.ports.filter((p) => p.risk === 'Alto');
+  const f1Score = clamp(100 - critPorts.length * 25 - highPorts.length * 12 - Math.max(0, shodan.ports.length - 4) * 4);
+  const f1Findings = shodan.ports.length
+    ? [
+        `${shodan.ports.length} puertos abiertos detectados vía Shodan InternetDB.`,
+        ...(critPorts.length ? [`Puertos críticos expuestos: ${critPorts.map((p) => `${p.port}/${p.service}`).join(', ')}.`] : []),
+      ]
+    : ['Sin puertos expuestos registrados en Shodan InternetDB.'];
+  const f1Recs = critPorts.length
+    ? ['Restringir puertos administrativos y bases de datos mediante firewall/VPN o Zero Trust.']
+    : ['Mantener principio de mínima exposición y revisar reglas perimetrales periódicamente.'];
+
+  // 2. Vulnerabilidades conocidas (CVEs + CISA KEV + EPSS) (weight 14%)
+  const cveCount = shodan.vulns.length;
+  const kevHits = cveIntel.filter((c) => c.inCisaKev);
+  const highEpssHits = cveIntel.filter((c) => !c.inCisaKev && (c.epssScore ?? 0) >= 0.4);
+  const f2Score = clamp(
+    100 -
+      kevHits.length * 35 -
+      highEpssHits.length * 15 -
+      Math.min(cveCount, 10) * 8 -
+      (cveCount > 10 ? 10 : 0)
+  );
+  const f2Findings = cveCount
+    ? [
+        `${cveCount} CVEs asociados a los servicios expuestos (${shodan.vulns.slice(0, 5).join(', ')}).`,
+        ...(kevHits.length
+          ? [`ALERTA CISA KEV: ${kevHits.length} CVE(s) activamente explotados (${kevHits.map((k) => k.cveId).join(', ')}).`]
+          : []),
+        ...(highEpssHits.length
+          ? [`${highEpssHits.length} CVE(s) con probabilidad EPSS >= 40% de explotación a 30 días.`]
+          : []),
+      ]
+    : ['No se detectaron CVEs públicos asociados en InternetDB ni coincidencias CISA KEV.'];
+  const f2Recs = kevHits.length
+    ? ['Aplicar parcheo de emergencia (< 7 días) para los CVEs listados en CISA KEV y aislar servicios vulnerables.']
+    : cveCount
+      ? ['Priorizar parcheo según probabilidad EPSS y verificar versiones de software expuestas.']
+      : ['Continuar con escaneos autenticados y gestión continua de parches.'];
+
+  // 3. Estado de certificados SSL/TLS & Cabeceras HTTP (weight 8%)
+  let f3Score = 88;
+  const f3Findings: string[] = [];
+  const f3Recs: string[] = [];
+  if (assetType === 'domain') {
+    if (ssl.status === 'Expirado') {
+      f3Score = 25;
+      f3Findings.push('El certificado más reciente en Certificate Transparency figura expirado.');
+      f3Recs.push('Renovar e instalar un certificado TLS vigente con automatización ACME.');
+    } else if (ssl.status === 'Por vencer') {
+      f3Score = 65;
+      f3Findings.push(`El certificado vence en ${ssl.daysUntilExpiry} días.`);
+      f3Recs.push('Programar renovación inmediata del certificado SSL/TLS antes de su expiración.');
+    } else if (ssl.status === 'Válido') {
+      f3Score = ssl.httpsReachable ? 96 : 82;
+      f3Findings.push(
+        `Certificado TLS vigente (${ssl.ctCertCount} registros históricos en CT${ssl.latestIssuer ? `, emisor: ${ssl.latestIssuer.slice(0, 60)}` : ''}).`
+      );
+      f3Recs.push('Habilitar HSTS y mantener TLS 1.2/1.3 exclusivo.');
+    } else {
+      f3Score = 55;
+      f3Findings.push('No se encontraron certificados válidos en registros CT públicos ni respuesta HTTPS.');
+      f3Recs.push('Implementar TLS válido en todos los endpoints HTTP expuestos.');
+    }
+  } else {
+    const has443 = shodan.ports.some((p) => p.port === 443 || p.port === 8443);
+    const has80Only = shodan.ports.some((p) => p.port === 80) && !has443;
+    f3Score = has80Only ? 60 : 90;
+    f3Findings.push(
+      has80Only
+        ? 'La IP expone HTTP (80) sin HTTPS (443) detectado.'
+        : 'Sin anomalías críticas de capa TLS reportadas para esta IP.'
+    );
+    f3Recs.push(has80Only ? 'Habilitar cifrado HTTPS y redirigir tráfico HTTP.' : 'Auditar suites de cifrado TLS periódicamente.');
+  }
+  if (httpSecurity?.reachable) {
+    const missingHeaders = httpSecurity.headers.filter((h) => h.status === 'missing').map((h) => h.name);
+    f3Score = clamp(f3Score * 0.72 + httpSecurity.score * 0.28);
+    f3Findings.push(
+      `Auditoría HTTP: ${httpSecurity.score}/100${httpSecurity.wafDetected ? ` · WAF/CDN: ${httpSecurity.wafDetected}` : ''}${missingHeaders.length ? ` · Faltantes: ${missingHeaders.slice(0, 3).join(', ')}` : ' · Cabeceras de seguridad completas'}.`
+    );
+    if (missingHeaders.length > 0) {
+      f3Recs.push(`Configurar cabeceras de seguridad faltantes (${missingHeaders.slice(0, 3).join(', ')}).`);
+    }
+  }
+
+  // 4. Higiene DNS, DNSSEC y RDAP (weight 8%)
+  let f4Score = 85;
+  const f4Findings: string[] = [];
+  const f4Recs: string[] = [];
+  if (dns) {
+    let score = 66;
+    if (dns.ns.length >= 2) {
+      score += 10;
+      f4Findings.push(`${dns.ns.length} servidores NS redundantes detectados.`);
+    } else {
+      f4Findings.push('Redundancia NS insuficiente (< 2 servidores de nombres).');
+      f4Recs.push('Configurar al menos 2 servidores NS geográficamente distribuidos.');
+    }
+    if (dns.caa.length > 0) {
+      score += 10;
+      f4Findings.push(`Registros CAA configurados (${dns.caa.length}) restringiendo emisión de certificados.`);
+    } else {
+      f4Findings.push('Sin registros CAA configurados en DNS.');
+      f4Recs.push('Publicar registros CAA para limitar las autoridades certificadoras autorizadas.');
+    }
+    if (rdap?.dnssecSigned) {
+      score += 8;
+      f4Findings.push('DNSSEC activo y firmado criptográficamente.');
+    } else {
+      f4Findings.push('DNSSEC no detectado en zona o registro DS.');
+      f4Recs.push('Habilitar firma DNSSEC en el registrador para prevenir suplantación DNS.');
+    }
+    if (rdap?.available) {
+      if (rdap.transferLock) {
+        score += 6;
+      } else {
+        f4Findings.push('Dominio sin bloqueo de transferencia (clientTransferProhibited) en RDAP.');
+        f4Recs.push('Activar bloqueo de transferencia del dominio en el registrador.');
+      }
+      if (rdap.daysUntilExpiry !== null && rdap.daysUntilExpiry <= 30) {
+        score -= 18;
+        f4Findings.push(`Dominio próximo a expirar en ${rdap.daysUntilExpiry} días (${rdap.registrar || 'RDAP'}).`);
+        f4Recs.push('Renovar registro del dominio inmediatamente y habilitar renovación automática.');
+      }
+    }
+    if (dns.aaaa.length > 0) score += 4;
+    f4Score = clamp(score);
+  } else {
+    f4Score = 85;
+    f4Findings.push('Objetivo tipo IP; los registros DNS de zona y RDAP aplican principalmente a dominios.');
+    f4Recs.push('Verificar registro PTR (rDNS) coherente con el servicio alojado.');
+  }
+
+  // 5. Seguridad de correo (SPF/DKIM/DMARC) (weight 9%)
+  let f5Score = 85;
+  const f5Findings: string[] = [];
+  const f5Recs: string[] = [];
+  if (dns) {
+    const { spf, dkim, dmarc } = dns.emailSecurity;
+    f5Score = clamp(spf.score * 0.35 + dkim.score * 0.25 + dmarc.score * 0.4);
+    f5Findings.push(`SPF: ${spf.present ? spf.policy : 'ausente'} · DKIM: ${dkim.present ? dkim.selectorsFound.join(', ') : 'no detectado en selectores comunes'} · DMARC: ${dmarc.present ? dmarc.policy : 'ausente'}.`);
+    if (!spf.present || spf.policy === 'permissive') f5Recs.push('Configurar registro SPF con política estricta (-all).');
+    if (!dmarc.present || dmarc.policy === 'none') f5Recs.push('Implementar política DMARC en modo quarantine o reject con reporte RUA.');
+    if (!dkim.present) f5Recs.push('Habilitar firma criptográfica DKIM en todos los proveedores de correo autorizados.');
+    if (f5Recs.length === 0) f5Recs.push('Mantener monitoreo continuo de reportes DMARC agregados (RUA).');
+  } else {
+    f5Findings.push('Auditoría SPF/DKIM/DMARC no aplica directamente a direcciones IP sin dominio asociado.');
+    f5Recs.push('Evaluar el dominio corporativo asociado si esta IP envía correo SMTP.');
+  }
+
+  // 6. Reputación IP/dominio (DNSBL) (weight 10%)
+  const listedDnsbl = dnsbl.filter((d) => d.listed);
+  const f6Score = clamp(100 - listedDnsbl.length * 35 - Math.round(abuseConfidenceScore * 0.4));
+  const f6Findings = listedDnsbl.length
+    ? [`Listado en ${listedDnsbl.length} listas DNSBL: ${listedDnsbl.map((d) => d.provider).join(', ')}.`]
+    : ['Limpio en Spamhaus ZEN, SpamCop y Barracuda BRBL.'];
+  const f6Recs = listedDnsbl.length
+    ? ['Investigar tráfico saliente comprometido, remediar causa raíz y solicitar delisting en las DNSBL afectadas.']
+    : ['Monitorear continuamente reputación de IP y alertas de abuso.'];
+
+  // 7. Presencia en feeds de amenazas (weight 14%)
+  const threatIocs = iocs.filter((i) => i.type !== 'cve');
+  const f7Score = clamp(
+    100 -
+      compromisedIps.length * 45 -
+      threatIocs.length * 20 -
+      vtMaliciousCount * 12 -
+      (isTorExit ? 15 : 0)
+  );
+  const f7Findings =
+    compromisedIps.length > 0 || threatIocs.length > 0
+      ? [
+          `${compromisedIps.length} coincidencias de IP comprometida y ${threatIocs.length} IOCs correlacionados en feeds de amenazas.`,
+          ...(isTorExit ? ['La IP coincide con un nodo de salida activo de la red Tor.'] : []),
+        ]
+      : ['Sin coincidencias en los 7 feeds de inteligencia de amenazas ni en URLhaus.'];
+  const f7Recs =
+    f7Score < 80
+      ? ['Aislar el activo de inmediato, auditar conexiones activas y bloquear IOCs en firewall/SIEM.']
+      : ['Mantener sincronización periódica de feeds de amenazas y correlación NetFlow.'];
+
+  // 8. Subdominios expuestos y riesgos de takeover (weight 8%)
+  const takeoverCount = subdomains.filter((s) => s.takeoverRisk).length;
+  const f8Score =
+    subdomains.length > 0
+      ? clamp(100 - takeoverCount * 35 - Math.min(subdomains.length, 40) * 0.45)
+      : 92;
+  const f8Findings =
+    subdomains.length > 0
+      ? [
+          assetType === 'domain'
+            ? `${subdomains.length} subdominios y hostnames enumerados pasivamente (incluyendo reverse IP); ${takeoverCount} con riesgo potencial de Subdomain Takeover.`
+            : `${subdomains.length} subdominios y hostnames descubiertos en esta IP (Shodan InternetDB, PTR, Reverse IP, Passive DNS y crt.sh); ${takeoverCount} con riesgo potencial de Takeover.`,
+        ]
+      : [
+          assetType === 'domain'
+            ? 'No se detectaron subdominios adicionales en Certificate Transparency ni fuentes pasivas.'
+            : 'No se encontraron subdominios ni hostnames públicos asociados a esta dirección IP.',
+        ];
+  const f8Recs =
+    takeoverCount > 0
+      ? ['Eliminar inmediatamente los registros CNAME colgantes o reclamar los recursos cloud correspondientes.']
+      : ['Revisar inventario de subdominios/hostnames asociados a la IP y desmantelar activos huérfanos regularmente.'];
+
+  // 9. Historial de filtraciones / data breaches (weight 7%)
+  const f9Score = clamp(100 - Math.min(breaches.breachCount, 5) * 16);
+  const f9Findings =
+    breaches.breachCount > 0
+      ? [`${breaches.breachCount} incidentes de filtración registrados (${breaches.source}).`]
+      : [`Sin filtraciones públicas registradas (${breaches.source}).`];
+  const f9Recs =
+    breaches.breachCount > 0
+      ? ['Forzar rotación de credenciales corporativas, activar MFA resistente a phishing y monitorear credenciales filtradas.']
+      : ['Mantener políticas de contraseñas robustas y autenticación multifactor obligatoria.'];
+
+  // 10. Exposición de servicios sensibles o mal configurados (weight 9%)
+  const exposedSensitive = shodan.ports.filter((p) => SENSITIVE_PORTS.has(p.port));
+  const f10Score = clamp(100 - exposedSensitive.length * 28 - (shodan.tags.includes('self-signed') ? 10 : 0));
+  const f10Findings =
+    exposedSensitive.length > 0
+      ? [`Servicios sensibles expuestos directamente: ${exposedSensitive.map((p) => `${p.service} (${p.port})`).join(', ')}.`]
+      : ['No se detectaron bases de datos, RDP, SMB, Telnet ni paneles críticos expuestos públicamente.'];
+  const f10Recs =
+    exposedSensitive.length > 0
+      ? ['Cerrar exposición directa a Internet de servicios sensibles y encapsular acceso detrás de VPN o túnel privado.']
+      : ['Conservar segmentación de red y realizar pruebas periódicas de superficie de ataque externa.'];
+
+  const factors: RiskFactorBreakdown[] = [
+    { id: 1, key: 'ports', name: 'Exposición de puertos y servicios', score: f1Score, weight: 13, status: factorStatus(f1Score), findings: f1Findings, recommendations: f1Recs },
+    { id: 2, key: 'cves', name: 'Vulnerabilidades conocidas (CVEs)', score: f2Score, weight: 14, status: factorStatus(f2Score), findings: f2Findings, recommendations: f2Recs },
+    { id: 3, key: 'ssl', name: 'Estado de certificados SSL/TLS', score: f3Score, weight: 8, status: factorStatus(f3Score), findings: f3Findings, recommendations: f3Recs },
+    { id: 4, key: 'dns', name: 'Higiene DNS y configuración', score: f4Score, weight: 8, status: factorStatus(f4Score), findings: f4Findings, recommendations: f4Recs },
+    { id: 5, key: 'email', name: 'Seguridad de correo (SPF/DKIM/DMARC)', score: f5Score, weight: 9, status: factorStatus(f5Score), findings: f5Findings, recommendations: f5Recs },
+    { id: 6, key: 'dnsbl', name: 'Reputación IP/dominio (DNSBL)', score: f6Score, weight: 10, status: factorStatus(f6Score), findings: f6Findings, recommendations: f6Recs },
+    { id: 7, key: 'threat_feeds', name: 'Presencia en feeds de amenazas', score: f7Score, weight: 14, status: factorStatus(f7Score), findings: f7Findings, recommendations: f7Recs },
+    { id: 8, key: 'subdomains', name: 'Subdominios expuestos y riesgos de takeover', score: f8Score, weight: 8, status: factorStatus(f8Score), findings: f8Findings, recommendations: f8Recs },
+    { id: 9, key: 'breaches', name: 'Historial de filtraciones / data breaches', score: f9Score, weight: 7, status: factorStatus(f9Score), findings: f9Findings, recommendations: f9Recs },
+    { id: 10, key: 'sensitive', name: 'Exposición de servicios sensibles o mal configurados', score: f10Score, weight: 9, status: factorStatus(f10Score), findings: f10Findings, recommendations: f10Recs },
+  ];
+
+  const totalWeight = factors.reduce((acc, f) => acc + f.weight, 0);
+  const weighted = factors.reduce((acc, f) => acc + f.score * f.weight, 0) / totalWeight;
+  const riskScore = clamp(weighted);
+  const riskGrade = computeRiskGrade(riskScore);
+
+  let threatVerdict: ThreatVerdict = 'Limpio';
+  if (compromisedIps.length > 0 || vtMaliciousCount >= 2 || abuseConfidenceScore >= 50 || listedDnsbl.length >= 2) {
+    threatVerdict = 'Comprometido';
+  } else if (threatIocs.length > 0 || listedDnsbl.length > 0 || takeoverCount > 0 || riskScore < 65 || isTorExit) {
+    threatVerdict = 'Sospechoso';
+  }
+
+  return { factors, riskScore, riskGrade, threatVerdict };
+}
+
+export async function runFullReconScan(
+  target: string,
+  assetType: AssetType,
+  env: WorkerEnv
+): Promise<ReconPayload> {
+  const analyzedAt = new Date().toISOString();
+
+  // Resolve primary IP if domain
+  let dns: DnsInfo | null = null;
+  let primaryIp = assetType === 'ip' ? target : '';
+
+  if (assetType === 'domain') {
+    dns = await fetchDnsAndEmail(target);
+    const publicIp = dns.a.find((ip) => isValidIpv4(ip) && !isPrivateOrReservedIpv4(ip));
+    if (dns.a.length > 0 && !publicIp) {
+      throw new Error(`El dominio ${target} resuelve únicamente a direcciones IP privadas/reservadas (bloqueado por SSRF).`);
+    }
+    primaryIp = publicIp || '';
+  }
+
+  // Load threat feed cache & run parallel OSINT queries (including HTTP Security & RDAP/DNSSEC)
+  const [feedIndex, geo, shodan, dnsbl, breaches, externalApis, httpSecurity, rdap] = await Promise.all([
+    getThreatFeedIndex(env, true),
+    primaryIp ? fetchGeoAsn(primaryIp) : Promise.resolve<GeoAsnInfo>({
+      ip: '',
+      countryCode: '',
+      countryName: 'Desconocido',
+      flag: '🌐',
+      city: 'N/D',
+      region: '',
+      isp: 'Desconocido',
+      org: 'Desconocida',
+      asn: 'N/D',
+      latitude: null,
+      longitude: null,
+      source: 'fallback',
+    }),
+    primaryIp ? fetchShodanInternetDb(primaryIp) : Promise.resolve<ShodanInfo>({
+      ip: '',
+      ports: [],
+      hostnames: [],
+      tags: [],
+      cpes: [],
+      vulns: [],
+      available: false,
+    }),
+    primaryIp ? checkDnsbl(primaryIp) : Promise.resolve<DnsblHit[]>([]),
+    fetchDataBreaches(assetType === 'domain' ? target : null, env),
+    queryExternalThreatApis(primaryIp, assetType === 'domain' ? target : null, env),
+    fetchHttpSecurityAudit(target, assetType),
+    assetType === 'domain' ? fetchRdapAndDnssec(target) : Promise.resolve<RdapDomainInfo | null>(null),
+  ]);
+
+  // Enumerate ALL subdomains & hostnames AND enrich CVEs with CISA KEV + FIRST EPSS in parallel
+  const [subSsl, cveIntel] = await Promise.all([
+    (async () => {
+      if (assetType === 'domain') {
+        const ipReverseMap = primaryIp
+          ? await fetchIpReverseHostnames(primaryIp, shodan.hostnames, env)
+          : new Map<string, SubdomainEntry['source']>();
+        return fetchSubdomainsAndSslForDomain(target, ipReverseMap, primaryIp || undefined);
+      }
+      return fetchSubdomainsAndSslForIp(primaryIp, shodan.hostnames, env);
+    })(),
+    enrichCvesWithKevAndEpss(shodan.vulns, env),
+  ]);
+
+  // Correlate against Lumu feeds + external APIs
+  const iocs: CorrelatedIOC[] = [];
+  const compromisedIps: CorrelatedIOC[] = [];
+
+  const ipFeedMatch = primaryIp ? feedIndex.ipMatches.get(primaryIp) : undefined;
+  const domFeedMatch = assetType === 'domain' ? feedIndex.domainMatches.get(target) : undefined;
+  const isTorExit = Boolean(ipFeedMatch?.isTor);
+
+  const ipFlaggedSources = new Set<string>(ipFeedMatch ? Array.from(ipFeedMatch.sources) : []);
+  for (const s of externalApis.extraFlaggedSources) ipFlaggedSources.add(s);
+
+  const isIpCompromised =
+    Boolean(ipFeedMatch?.isCompromised) ||
+    externalApis.abuseConfidenceScore >= 40 ||
+    externalApis.vtMaliciousCount >= 2 ||
+    externalApis.urlhausMaliciousCount > 0;
+
+  if (primaryIp && (ipFlaggedSources.size > 0 || isIpCompromised)) {
+    const compIoc: CorrelatedIOC = {
+      id: `ioc-ip-${primaryIp}`,
+      indicator: primaryIp,
+      type: 'ip',
+      category: isIpCompromised ? 'IP Comprometida' : isTorExit ? 'Nodo de Salida Tor' : 'Reputación IP',
+      isCompromisedIp: isIpCompromised,
+      severity: isIpCompromised ? 'Crítico' : 'Alto',
+      sources: Array.from(ipFlaggedSources),
+      countryCode: geo.countryCode,
+      countryName: geo.countryName,
+      flag: geo.flag,
+      malwareFamily: ipFeedMatch && ipFeedMatch.malware.size > 0 ? Array.from(ipFeedMatch.malware).join(', ') : null,
+      description: isIpCompromised
+        ? `IP primaria marcada como comprometida por ${Array.from(ipFlaggedSources).join(', ')}.`
+        : `IP detectada en feeds de inteligencia: ${Array.from(ipFlaggedSources).join(', ')}.`,
+      lastSeen: analyzedAt,
+    };
+    iocs.push(compIoc);
+    if (isIpCompromised) compromisedIps.push(compIoc);
+  }
+
+  if (assetType === 'domain' && domFeedMatch) {
+    iocs.push({
+      id: `ioc-dom-${target}`,
+      indicator: target,
+      type: 'domain',
+      category: 'Dominio Malicioso',
+      isCompromisedIp: false,
+      severity: 'Crítico',
+      sources: Array.from(domFeedMatch.sources),
+      countryCode: geo.countryCode,
+      countryName: geo.countryName,
+      flag: geo.flag,
+      malwareFamily: domFeedMatch.malware.size > 0 ? Array.from(domFeedMatch.malware).join(', ') : null,
+      description: `Dominio correlacionado en feeds de amenazas (${Array.from(domFeedMatch.sources).join(', ')}).`,
+      lastSeen: analyzedAt,
+    });
+  }
+
+  // Also check if any discovered subdomain resolved to a compromised IP!
+  for (const sub of subSsl.subdomains) {
+    if (sub.resolvedIp && sub.resolvedIp !== primaryIp) {
+      const subIpMatch = feedIndex.ipMatches.get(sub.resolvedIp);
+      if (subIpMatch && subIpMatch.isCompromised) {
+        const subIoc: CorrelatedIOC = {
+          id: `ioc-subip-${sub.resolvedIp}`,
+          indicator: sub.resolvedIp,
+          type: 'ip',
+          category: 'IP Comprometida (Subdominio)',
+          isCompromisedIp: true,
+          severity: 'Crítico',
+          sources: Array.from(subIpMatch.sources),
+          countryCode: geo.countryCode,
+          countryName: geo.countryName,
+          flag: geo.flag,
+          malwareFamily: subIpMatch.malware.size > 0 ? Array.from(subIpMatch.malware).join(', ') : null,
+          description: `Subdominio ${sub.hostname} resuelve a una IP comprometida (${Array.from(subIpMatch.sources).join(', ')}).`,
+          lastSeen: analyzedAt,
+        };
+        iocs.push(subIoc);
+        compromisedIps.push(subIoc);
+      }
+    }
+  }
+
+  // Add CVE IOCs from Shodan InternetDB
+  for (const cve of shodan.vulns) {
+    iocs.push({
+      id: `ioc-cve-${cve}`,
+      indicator: cve,
+      type: 'cve',
+      category: 'Vulnerabilidad CVE',
+      isCompromisedIp: false,
+      severity: 'Alto',
+      sources: ['Shodan InternetDB'],
+      countryCode: geo.countryCode,
+      countryName: geo.countryName,
+      flag: geo.flag,
+      malwareFamily: null,
+      description: `Vulnerabilidad pública ${cve} detectada en servicios expuestos del activo.`,
+      lastSeen: analyzedAt,
+    });
+  }
+
+  const bgp = await fetchBgpMetadata(primaryIp, isTorExit, ipFlaggedSources.size);
+
+  const { factors, riskScore, riskGrade, threatVerdict } = calculateTenFactorScore({
+    assetType,
+    shodan,
+    ssl: subSsl.ssl,
+    dns,
+    dnsbl,
+    subdomains: subSsl.subdomains,
+    breaches,
+    iocs,
+    compromisedIps,
+    abuseConfidenceScore: externalApis.abuseConfidenceScore,
+    vtMaliciousCount: externalApis.vtMaliciousCount,
+    isTorExit,
+    httpSecurity,
+    rdap,
+    cveIntel,
+  });
+
+  const compliance = buildComplianceMapping(factors, httpSecurity, rdap, cveIntel);
+
+  return {
+    target,
+    assetType,
+    analyzedAt,
+    primaryIp,
+    geo,
+    shodan,
+    dns,
+    subdomains: subSsl.subdomains,
+    ssl: subSsl.ssl,
+    dnsbl,
+    breaches,
+    bgp,
+    externalIntel: externalApis.results,
+    iocs,
+    compromisedIps,
+    factors,
+    riskScore,
+    riskGrade,
+    threatVerdict,
+    httpSecurity,
+    rdap,
+    cveIntel,
+    compliance,
+  };
+}
+
+function stripHtmlToPlainText(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cvssToSeverity(score: number | null): string {
+  if (score === null || Number.isNaN(score)) return 'Desconocida';
+  if (score >= 9.0) return 'Crítico';
+  if (score >= 7.0) return 'Alto';
+  if (score >= 4.0) return 'Medio';
+  if (score > 0) return 'Bajo';
+  return 'Info';
+}
+
+export async function lookupCveDetails(rawCveId: string): Promise<CveDetailResponse> {
+  const cveId = rawCveId.trim().toUpperCase();
+  if (!CVE_REGEX.test(cveId)) {
+    throw new Error('Formato de CVE inválido. Debe cumplir el estándar CVE-YYYY-NNNN.');
+  }
+
+  const cvedetailsUrl = `https://www.cvedetails.com/cve/${encodeURIComponent(cveId)}/`;
+
+  // 1. Primary: CVEdetails.com HTML parse (strictly validated CVE ID & plain text extraction)
+  try {
+    const res = await fetchWithTimeout(
+      cvedetailsUrl,
+      {
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      },
+      5500
+    );
+    if (res.ok) {
+      const html = await res.text();
+      const descMatch =
+        /<div[^>]*id="cvedetailssummary"[^>]*>([\s\S]*?)<\/div>/i.exec(html) ||
+        /<div[^>]*class="[^"]*cvedetailssummary[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(html) ||
+        /<meta[^>]*name="description"[^>]*content="([^"]+)"/i.exec(html);
+
+      const rawDesc = descMatch?.[1] ? stripHtmlToPlainText(descMatch[1]) : '';
+      if (rawDesc && rawDesc.length > 30 && !rawDesc.toLowerCase().includes('cloudflare') && !rawDesc.toLowerCase().includes('attention required')) {
+        const scoreMatch = /cvssbox[^>]*>\s*([0-9]+\.[0-9])/i.exec(html) || /Base Score[^0-9]*([0-9]+\.[0-9])/i.exec(html);
+        const cweMatch = /(CWE-\d+)/i.exec(html);
+        const pubMatch = /Published[^0-9]*(\d{4}-\d{2}-\d{2})/i.exec(html);
+        const cvssScore = scoreMatch ? Number(scoreMatch[1]) : null;
+        return {
+          cveId,
+          description: rawDesc.slice(0, 1200),
+          cvssScore,
+          severity: cvssToSeverity(cvssScore),
+          publishedDate: pubMatch?.[1] || null,
+          cwe: cweMatch?.[1]?.toUpperCase() || null,
+          source: 'CVEdetails.com',
+          cvedetailsUrl,
+        };
+      }
+    }
+  } catch {
+    // Automatic fallback to MITRE CVE Services v5
+  }
+
+  // 2. Fallback 1: MITRE CVE Services v5 (official free JSON API)
+  try {
+    const res = await fetchWithTimeout(`https://cveawg.mitre.org/api/cve/${encodeURIComponent(cveId)}`, {}, 6500);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        cveMetadata?: { datePublished?: string };
+        containers?: {
+          cna?: {
+            descriptions?: Array<{ lang?: string; value?: string }>;
+            metrics?: Array<{
+              cvssV3_1?: { baseScore?: number; baseSeverity?: string };
+              cvssV3_0?: { baseScore?: number; baseSeverity?: string };
+              cvssV4_0?: { baseScore?: number; baseSeverity?: string };
+            }>;
+            problemTypes?: Array<{ descriptions?: Array<{ cweId?: string; description?: string }> }>;
+          };
+        };
+      };
+      const cna = data.containers?.cna;
+      const desc =
+        cna?.descriptions?.find((d) => d.lang?.toLowerCase().startsWith('es'))?.value ||
+        cna?.descriptions?.find((d) => d.lang?.toLowerCase().startsWith('en'))?.value ||
+        cna?.descriptions?.[0]?.value ||
+        '';
+      const metric = cna?.metrics?.[0];
+      const cvssObj = metric?.cvssV4_0 || metric?.cvssV3_1 || metric?.cvssV3_0;
+      const cvssScore = typeof cvssObj?.baseScore === 'number' ? cvssObj.baseScore : null;
+      const cweEntry = cna?.problemTypes?.[0]?.descriptions?.[0];
+      const cwe = cweEntry?.cweId || cweEntry?.description?.slice(0, 60) || null;
+      if (desc) {
+        return {
+          cveId,
+          description: stripHtmlToPlainText(desc).slice(0, 1200),
+          cvssScore,
+          severity: cvssScore !== null ? cvssToSeverity(cvssScore) : cvssObj?.baseSeverity || 'Desconocida',
+          publishedDate: data.cveMetadata?.datePublished?.slice(0, 10) || null,
+          cwe,
+          source: 'MITRE CVE v5',
+          cvedetailsUrl,
+        };
+      }
+    }
+  } catch {
+    // Automatic fallback to NIST NVD v2
+  }
+
+  // 3. Fallback 2: NIST NVD API v2
+  try {
+    const res = await fetchWithTimeout(
+      `https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(cveId)}`,
+      {},
+      7500
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        vulnerabilities?: Array<{
+          cve?: {
+            published?: string;
+            descriptions?: Array<{ lang?: string; value?: string }>;
+            metrics?: {
+              cvssMetricV31?: Array<{ cvssData?: { baseScore?: number; baseSeverity?: string } }>;
+              cvssMetricV30?: Array<{ cvssData?: { baseScore?: number; baseSeverity?: string } }>;
+              cvssMetricV2?: Array<{ cvssData?: { baseScore?: number } }>;
+            };
+            weaknesses?: Array<{ description?: Array<{ value?: string }> }>;
+          };
+        }>;
+      };
+      const cveObj = data.vulnerabilities?.[0]?.cve;
+      if (cveObj) {
+        const desc =
+          cveObj.descriptions?.find((d) => d.lang === 'es')?.value ||
+          cveObj.descriptions?.find((d) => d.lang === 'en')?.value ||
+          cveObj.descriptions?.[0]?.value ||
+          'Descripción no disponible.';
+        const cvssScore =
+          cveObj.metrics?.cvssMetricV31?.[0]?.cvssData?.baseScore ??
+          cveObj.metrics?.cvssMetricV30?.[0]?.cvssData?.baseScore ??
+          cveObj.metrics?.cvssMetricV2?.[0]?.cvssData?.baseScore ??
+          null;
+        const cwe = cveObj.weaknesses?.[0]?.description?.[0]?.value || null;
+        return {
+          cveId,
+          description: stripHtmlToPlainText(desc).slice(0, 1200),
+          cvssScore,
+          severity: cvssToSeverity(cvssScore),
+          publishedDate: cveObj.published?.slice(0, 10) || null,
+          cwe,
+          source: 'NIST NVD v2',
+          cvedetailsUrl,
+        };
+      }
+    }
+  } catch {
+    // Fall through
+  }
+
+  return {
+    cveId,
+    description:
+      'No se pudo obtener la descripción automáticamente debido a límites de consulta externos. Utiliza el botón inferior para abrir la ficha completa directamente en CVEdetails.com.',
+    cvssScore: null,
+    severity: 'Desconocida',
+    publishedDate: null,
+    cwe: null,
+    source: 'CVEdetails.com',
+    cvedetailsUrl,
+  };
+}
+
+interface ParsedFlow {
+  srcIp: string;
+  dstIp: string;
+  dstPort: number;
+  bytes: number;
+  packets: number;
+  protocol: string;
+  timestamp: number | null;
+}
+
+function parseNetFlowInput(rawText: string): ParsedFlow[] {
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+
+  // Try JSON first
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : typeof parsed === 'object' && parsed !== null && Array.isArray((parsed as { flows?: unknown[] }).flows)
+          ? (parsed as { flows: unknown[] }).flows
+          : [parsed];
+      return arr
+        .map((item) => {
+          const r = item as Record<string, unknown>;
+          const srcIp = String(r.src_ip ?? r.srcIp ?? r.source_ip ?? r.source ?? r.src ?? '').trim();
+          const dstIp = String(r.dst_ip ?? r.dstIp ?? r.dest_ip ?? r.destination ?? r.dst ?? '').trim();
+          const dstPort = Number(r.dst_port ?? r.dstPort ?? r.dest_port ?? r.dport ?? r.port ?? 0);
+          const bytes = Number(r.bytes ?? r.octets ?? r.in_bytes ?? r.byte_count ?? 0);
+          const packets = Number(r.packets ?? r.pkts ?? r.packet_count ?? 1);
+          const protocol = String(r.protocol ?? r.proto ?? 'TCP').toUpperCase();
+          const tsRaw = r.timestamp ?? r.ts ?? r.time ?? r.first_switched;
+          const ts = tsRaw ? (typeof tsRaw === 'number' ? tsRaw : Date.parse(String(tsRaw))) : null;
+          return {
+            srcIp,
+            dstIp,
+            dstPort: Number.isFinite(dstPort) ? dstPort : 0,
+            bytes: Number.isFinite(bytes) ? bytes : 0,
+            packets: Number.isFinite(packets) ? packets : 1,
+            protocol,
+            timestamp: ts && !Number.isNaN(ts) ? ts : null,
+          };
+        })
+        .filter((f) => isValidIpv4(f.srcIp) && isValidIpv4(f.dstIp));
+    } catch {
+      // Fall through to CSV parser
+    }
+  }
+
+  // CSV parser (supports headers or positional src_ip,dst_ip,dst_port,protocol,bytes,packets,timestamp)
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+  if (lines.length === 0) return [];
+
+  const firstCols = lines[0].split(/[,;\t]+/).map((c) => c.trim().toLowerCase());
+  const hasHeader = firstCols.some((c) =>
+    ['src_ip', 'srcip', 'source_ip', 'source', 'dst_ip', 'dstip', 'dest_ip', 'bytes'].includes(c)
+  );
+  const startIdx = hasHeader ? 1 : 0;
+
+  const findCol = (names: string[], fallback: number) => {
+    if (!hasHeader) return fallback;
+    const i = firstCols.findIndex((c) => names.includes(c));
+    return i >= 0 ? i : fallback;
+  };
+
+  const iSrc = findCol(['src_ip', 'srcip', 'source_ip', 'source', 'src'], 0);
+  const iDst = findCol(['dst_ip', 'dstip', 'dest_ip', 'destination', 'dst'], 1);
+  const iPort = findCol(['dst_port', 'dstport', 'dest_port', 'dport', 'port'], 2);
+  const iProto = findCol(['protocol', 'proto'], 3);
+  const iBytes = findCol(['bytes', 'octets', 'byte_count', 'in_bytes'], 4);
+  const iPkts = findCol(['packets', 'pkts', 'packet_count'], 5);
+  const iTs = findCol(['timestamp', 'ts', 'time', 'first_switched'], 6);
+
+  const flows: ParsedFlow[] = [];
+  for (let i = startIdx; i < lines.length && flows.length < 15000; i++) {
+    const cols = lines[i].split(/[,;\t]+/).map((c) => c.trim());
+    const srcIp = cols[iSrc] || '';
+    const dstIp = cols[iDst] || '';
+    if (!isValidIpv4(srcIp) || !isValidIpv4(dstIp)) continue;
+    const dstPort = Number(cols[iPort] || 0);
+    const bytes = Number(cols[iBytes] || 0);
+    const packets = Number(cols[iPkts] || 1);
+    const protocol = (cols[iProto] || 'TCP').toUpperCase();
+    const tsRaw = cols[iTs];
+    const ts = tsRaw ? (/^\d+$/.test(tsRaw) ? Number(tsRaw) : Date.parse(tsRaw)) : null;
+
+    flows.push({
+      srcIp,
+      dstIp,
+      dstPort: Number.isFinite(dstPort) ? dstPort : 0,
+      bytes: Number.isFinite(bytes) ? bytes : 0,
+      packets: Number.isFinite(packets) ? packets : 1,
+      protocol,
+      timestamp: ts && !Number.isNaN(ts) ? ts : null,
+    });
+  }
+  return flows;
+}
+
+export async function analyzeNetFlowData(
+  rawText: string,
+  env: WorkerEnv
+): Promise<NetFlowAnalysisResponse> {
+  const flows = parseNetFlowInput(rawText);
+  if (flows.length === 0) {
+    throw new Error(
+      'No se encontraron registros NetFlow/IPFIX válidos. Usa formato CSV (src_ip,dst_ip,dst_port,protocol,bytes,packets,timestamp) o JSON.'
+    );
+  }
+
+  const feedIndex = await getThreatFeedIndex(env, true);
+
+  const srcSet = new Set<string>();
+  const dstSet = new Set<string>();
+  const externalIps = new Set<string>();
+  const srcPortsMap = new Map<string, Set<number>>();
+  const pairStats = new Map<string, { src: string; dst: string; count: number; bytes: number; timestamps: number[]; ports: Set<number> }>();
+  const talkersMap = new Map<string, { flows: number; bytes: number; ports: Set<number> }>();
+
+  let totalBytes = 0;
+
+  for (const f of flows) {
+    srcSet.add(f.srcIp);
+    dstSet.add(f.dstIp);
+    totalBytes += f.bytes;
+
+    if (!isPrivateOrReservedIp(f.srcIp)) externalIps.add(f.srcIp);
+    if (!isPrivateOrReservedIp(f.dstIp)) externalIps.add(f.dstIp);
+
+    if (!srcPortsMap.has(f.srcIp)) srcPortsMap.set(f.srcIp, new Set());
+    if (f.dstPort > 0) srcPortsMap.get(f.srcIp)!.add(f.dstPort);
+
+    const pairKey = `${f.srcIp}->${f.dstIp}`;
+    let pair = pairStats.get(pairKey);
+    if (!pair) {
+      pair = { src: f.srcIp, dst: f.dstIp, count: 0, bytes: 0, timestamps: [], ports: new Set() };
+      pairStats.set(pairKey, pair);
+    }
+    pair.count++;
+    pair.bytes += f.bytes;
+    if (f.dstPort > 0) pair.ports.add(f.dstPort);
+    if (f.timestamp !== null) pair.timestamps.push(f.timestamp);
+
+    for (const ip of [f.srcIp, f.dstIp]) {
+      let tk = talkersMap.get(ip);
+      if (!tk) {
+        tk = { flows: 0, bytes: 0, ports: new Set() };
+        talkersMap.set(ip, tk);
+      }
+      tk.flows++;
+      tk.bytes += f.bytes;
+      if (f.dstPort > 0) tk.ports.add(f.dstPort);
+    }
+  }
+
+  const anomalies: NetFlowAnomaly[] = [];
+  const correlatedIocs: CorrelatedIOC[] = [];
+  const matchedMaliciousIps = new Set<string>();
+  const now = new Date().toISOString();
+
+  // 1. Correlate external IPs against Lumu feeds + URLhaus
+  for (const extIp of externalIps) {
+    const match = feedIndex.ipMatches.get(extIp);
+    if (match && match.sources.size > 0) {
+      matchedMaliciousIps.add(extIp);
+      const sources = Array.from(match.sources);
+      correlatedIocs.push({
+        id: `nf-ioc-${extIp}`,
+        indicator: extIp,
+        type: 'ip',
+        category: match.isCompromised ? 'IP Comprometida (NetFlow)' : 'Nodo Tor / Feed',
+        isCompromisedIp: match.isCompromised,
+        severity: match.isCompromised ? 'Crítico' : 'Alto',
+        sources,
+        countryCode: '',
+        countryName: 'Externo',
+        flag: '🌐',
+        malwareFamily: match.malware.size > 0 ? Array.from(match.malware).join(', ') : null,
+        description: `Comunicación observada en NetFlow con IP listada en ${sources.join(', ')}.`,
+        lastSeen: now,
+      });
+    }
+  }
+
+  // Enrich up to 6 matched malicious IPs with geo/flag for visibility
+  const geoPromises = correlatedIocs.slice(0, 6).map(async (ioc) => {
+    const g = await fetchGeoAsn(ioc.indicator);
+    ioc.countryCode = g.countryCode;
+    ioc.countryName = g.countryName;
+    ioc.flag = g.flag;
+  });
+  await Promise.all(geoPromises);
+  const iocGeoMap = new Map(correlatedIocs.map((c) => [c.indicator, c]));
+
+  // 2. Pair-based anomalies (malicious IP traffic, exfiltration, beaconing, critical ports)
+  for (const pair of pairStats.values()) {
+    const dstMatch = feedIndex.ipMatches.get(pair.dst);
+    const srcMatch = feedIndex.ipMatches.get(pair.src);
+
+    if (dstMatch || srcMatch) {
+      const badIp = dstMatch ? pair.dst : pair.src;
+      const m = dstMatch || srcMatch!;
+      const geoInfo = iocGeoMap.get(badIp);
+      anomalies.push({
+        id: `anom-ioc-${pair.src}-${pair.dst}`,
+        type: 'IP Maliciosa / IOC',
+        severity: m.isCompromised ? 'Crítico' : 'Alto',
+        sourceIp: pair.src,
+        destIp: pair.dst,
+        destPort: Array.from(pair.ports)[0] ?? null,
+        description: `Tráfico detectado (${pair.count} flujos, ${(pair.bytes / 1024).toFixed(1)} KB) involucrando IP marcada en ${Array.from(m.sources).join(', ')}.`,
+        matchedFeeds: Array.from(m.sources),
+        countryCode: geoInfo?.countryCode,
+        countryName: geoInfo?.countryName,
+        flag: geoInfo?.flag,
+      });
+    }
+
+    // Data exfiltration heuristic: >= 25 MB outbound to an external IP
+    if (!isPrivateOrReservedIp(pair.dst) && pair.bytes >= 25 * 1024 * 1024) {
+      anomalies.push({
+        id: `anom-exfil-${pair.src}-${pair.dst}`,
+        type: 'Exfiltración',
+        severity: 'Crítico',
+        sourceIp: pair.src,
+        destIp: pair.dst,
+        destPort: Array.from(pair.ports)[0] ?? null,
+        description: `Volumen saliente anómalo de ${(pair.bytes / (1024 * 1024)).toFixed(2)} MB hacia IP externa en ${pair.count} flujos.`,
+        matchedFeeds: dstMatch ? Array.from(dstMatch.sources) : [],
+      });
+    }
+
+    // Beaconing heuristic: >= 5 periodic connections with low interval variance (CV < 0.25)
+    if (pair.timestamps.length >= 5) {
+      const sorted = [...pair.timestamps].sort((a, b) => a - b);
+      const deltas: number[] = [];
+      for (let i = 1; i < sorted.length; i++) {
+        const d = sorted[i] - sorted[i - 1];
+        if (d > 0) deltas.push(d);
+      }
+      if (deltas.length >= 4) {
+        const mean = deltas.reduce((a, b) => a + b, 0) / deltas.length;
+        const variance = deltas.reduce((a, b) => a + (b - mean) ** 2, 0) / deltas.length;
+        const stdDev = Math.sqrt(variance);
+        const cv = mean > 0 ? stdDev / mean : 1;
+        if (cv < 0.25 && mean >= 1000) {
+          anomalies.push({
+            id: `anom-beacon-${pair.src}-${pair.dst}`,
+            type: 'Beaconing',
+            severity: dstMatch ? 'Crítico' : 'Alto',
+            sourceIp: pair.src,
+            destIp: pair.dst,
+            destPort: Array.from(pair.ports)[0] ?? null,
+            description: `Patrón periódico compatible con C2 beaconing (${pair.count} conexiones cada ~${Math.round(mean / 1000)}s, jitter ${(cv * 100).toFixed(1)}%).`,
+            matchedFeeds: dstMatch ? Array.from(dstMatch.sources) : [],
+          });
+        }
+      }
+    }
+
+    // Critical port exposure / lateral movement
+    for (const p of pair.ports) {
+      if (SENSITIVE_PORTS.has(p)) {
+        const svc = PORT_CATALOG[p]?.service || `Puerto ${p}`;
+        anomalies.push({
+          id: `anom-port-${pair.src}-${pair.dst}-${p}`,
+          type: 'Puerto Crítico',
+          severity: p === 445 || p === 3389 || p === 23 ? 'Alto' : 'Medio',
+          sourceIp: pair.src,
+          destIp: pair.dst,
+          destPort: p,
+          description: `Tráfico observado hacia puerto crítico ${p} (${svc}) con ${pair.count} flujos.`,
+          matchedFeeds: dstMatch ? Array.from(dstMatch.sources) : [],
+        });
+        break;
+      }
+    }
+  }
+
+  // 3. Port scan heuristic: single source hitting >= 8 distinct destination ports
+  for (const [srcIp, ports] of srcPortsMap.entries()) {
+    if (ports.size >= 8) {
+      const m = feedIndex.ipMatches.get(srcIp);
+      anomalies.push({
+        id: `anom-scan-${srcIp}`,
+        type: 'Escaneo de Puertos',
+        severity: ports.size >= 20 ? 'Crítico' : 'Alto',
+        sourceIp: srcIp,
+        destIp: 'Múltiples destinos',
+        destPort: null,
+        description: `El host origen sondeó ${ports.size} puertos distintos (${Array.from(ports).slice(0, 8).join(', ')}...).`,
+        matchedFeeds: m ? Array.from(m.sources) : [],
+      });
+    }
+  }
+
+  const sevRank: Record<SeverityLevel, number> = { Crítico: 4, Alto: 3, Medio: 2, Bajo: 1, Info: 0 };
+  anomalies.sort((a, b) => sevRank[b.severity] - sevRank[a.severity]);
+
+  const topTalkers = Array.from(talkersMap.entries())
+    .map(([ip, stats]) => ({
+      ip,
+      flows: stats.flows,
+      bytes: stats.bytes,
+      uniquePorts: stats.ports.size,
+      matchedFeeds: Array.from(feedIndex.ipMatches.get(ip)?.sources || []),
+    }))
+    .sort((a, b) => b.bytes - a.bytes || b.flows - a.flows)
+    .slice(0, 12);
+
+  return {
+    totalFlows: flows.length,
+    uniqueSourceIps: srcSet.size,
+    uniqueDestIps: dstSet.size,
+    totalBytes,
+    externalIpsChecked: externalIps.size,
+    maliciousMatches: matchedMaliciousIps.size,
+    anomalies: anomalies.slice(0, 100),
+    topTalkers,
+    correlatedIocs,
+  };
+}
