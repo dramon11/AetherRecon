@@ -26,6 +26,7 @@ import type { WorkerEnv } from './types.ts';
 import {
   countryCodeToFlag,
   CVE_REGEX,
+  isoCodeToSpanishName,
   isPrivateOrReservedIp,
   isPrivateOrReservedIpv4,
   isValidIpv4,
@@ -94,10 +95,13 @@ const TAKEOVER_FINGERPRINTS: Array<{ provider: string; patterns: string[] }> = [
 ];
 
 async function queryDoh(name: string, type: string): Promise<{ status: number; answers: Array<{ data: string; type: number }> }> {
+  // Prefer dns.google first on Cloudflare Workers to avoid Cloudflare-to-Cloudflare edge quirks,
+  // with cloudflare-dns.com as immediate fallback.
   const urls = [
-    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
     `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
+    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
   ];
+  let fallbackResult: { status: number; answers: Array<{ data: string; type: number }> } | null = null;
   for (const url of urls) {
     try {
       const res = await fetchWithTimeout(url, { headers: { Accept: 'application/dns-json' } }, 4500);
@@ -106,17 +110,19 @@ async function queryDoh(name: string, type: string): Promise<{ status: number; a
         Status?: number;
         Answer?: Array<{ data?: string; type?: number }>;
       };
-      return {
+      const parsed = {
         status: json.Status ?? 0,
         answers: (json.Answer || [])
           .filter((a) => typeof a.data === 'string')
           .map((a) => ({ data: (a.data || '').replace(/^"|"$/g, '').replace(/\.$/, ''), type: a.type ?? 0 })),
       };
+      if (parsed.answers.length > 0) return parsed;
+      if (!fallbackResult) fallbackResult = parsed;
     } catch {
       continue;
     }
   }
-  return { status: -1, answers: [] };
+  return fallbackResult || { status: -1, answers: [] };
 }
 
 async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
@@ -136,9 +142,100 @@ async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
   };
   if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return empty;
 
-  // Primary: ipwho.is
+  // 1. Primary (Cloudflare-Workers-safe, no shared egress rate limit): GeoJS
   try {
-    const res = await fetchWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`, {}, 5500);
+    const res = await fetchWithTimeout(
+      `https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`,
+      { headers: { Accept: 'application/json' } },
+      4500
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        country_code?: string;
+        country?: string;
+        city?: string;
+        region?: string;
+        asn?: number | string;
+        organization?: string;
+        organization_name?: string;
+        latitude?: string | number;
+        longitude?: string | number;
+      };
+      const cc = (data.country_code || '').trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX') {
+        const asnNum = data.asn ? String(data.asn).replace(/^AS/i, '') : '';
+        const orgClean =
+          data.organization_name ||
+          (data.organization ? data.organization.replace(/^AS\d+\s+/i, '').trim() : '') ||
+          'Desconocida';
+        const lat = data.latitude !== undefined ? Number(data.latitude) : NaN;
+        const lon = data.longitude !== undefined ? Number(data.longitude) : NaN;
+        return {
+          ip,
+          countryCode: cc,
+          countryName: isoCodeToSpanishName(cc, data.country),
+          flag: countryCodeToFlag(cc),
+          city: data.city || data.region || 'N/D',
+          region: data.region || '',
+          isp: orgClean,
+          org: orgClean,
+          asn: asnNum ? `AS${asnNum}` : 'N/D',
+          latitude: Number.isFinite(lat) ? lat : null,
+          longitude: Number.isFinite(lon) ? lon : null,
+          source: 'geojs.io',
+        };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 2. Fallback: Official RIPE NCC MaxMind GeoLite (never rate-limits Cloudflare Workers)
+  try {
+    const res = await fetchWithTimeout(
+      `https://stat.ripe.net/data/maxmind-geo-lite/data.json?resource=${encodeURIComponent(ip)}`,
+      { headers: { Accept: 'application/json' } },
+      5000
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        data?: {
+          located_resources?: Array<{
+            locations?: Array<{
+              country?: string;
+              city?: string;
+              latitude?: number;
+              longitude?: number;
+            }>;
+          }>;
+        };
+      };
+      const loc = json.data?.located_resources?.[0]?.locations?.[0];
+      const cc = (loc?.country || '').trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX') {
+        return {
+          ip,
+          countryCode: cc,
+          countryName: isoCodeToSpanishName(cc),
+          flag: countryCodeToFlag(cc),
+          city: loc?.city || 'N/D',
+          region: '',
+          isp: 'Desconocido',
+          org: 'Desconocida',
+          asn: 'N/D',
+          latitude: typeof loc?.latitude === 'number' ? loc.latitude : null,
+          longitude: typeof loc?.longitude === 'number' ? loc.longitude : null,
+          source: 'ripestat',
+        };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 3. Fallback: ipwho.is
+  try {
+    const res = await fetchWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`, {}, 4500);
     if (res.ok) {
       const data = (await res.json()) as {
         success?: boolean;
@@ -150,12 +247,12 @@ async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
         longitude?: number;
         connection?: { asn?: number; org?: string; isp?: string };
       };
-      if (data.success && data.country_code) {
-        const cc = data.country_code.toUpperCase();
+      const cc = (data.country_code || '').trim().toUpperCase();
+      if (data.success && /^[A-Z]{2}$/.test(cc)) {
         return {
           ip,
           countryCode: cc,
-          countryName: data.country || cc,
+          countryName: isoCodeToSpanishName(cc, data.country),
           flag: countryCodeToFlag(cc),
           city: data.city || 'N/D',
           region: data.region || '',
@@ -172,9 +269,9 @@ async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
     // Fallback below
   }
 
-  // Fallback: ipinfo.io
+  // 4. Fallback: ipinfo.io
   try {
-    const res = await fetchWithTimeout(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, {}, 5500);
+    const res = await fetchWithTimeout(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, {}, 4500);
     if (res.ok) {
       const data = (await res.json()) as {
         country?: string;
@@ -183,25 +280,54 @@ async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
         org?: string;
         loc?: string;
       };
-      const cc = (data.country || '').toUpperCase();
-      const [latStr, lonStr] = (data.loc || '').split(',');
-      const orgParts = (data.org || '').split(' ');
-      const asn = orgParts[0]?.startsWith('AS') ? orgParts[0] : 'N/D';
-      const orgName = asn !== 'N/D' ? orgParts.slice(1).join(' ') : data.org || 'Desconocida';
-      return {
-        ip,
-        countryCode: cc,
-        countryName: cc || 'Desconocido',
-        flag: countryCodeToFlag(cc),
-        city: data.city || 'N/D',
-        region: data.region || '',
-        isp: orgName || 'Desconocido',
-        org: orgName || 'Desconocida',
-        asn,
-        latitude: latStr ? Number(latStr) : null,
-        longitude: lonStr ? Number(lonStr) : null,
-        source: 'ipinfo.io',
+      const cc = (data.country || '').trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(cc)) {
+        const [latStr, lonStr] = (data.loc || '').split(',');
+        const orgParts = (data.org || '').split(' ');
+        const asn = orgParts[0]?.startsWith('AS') ? orgParts[0] : 'N/D';
+        const orgName = asn !== 'N/D' ? orgParts.slice(1).join(' ') : data.org || 'Desconocida';
+        return {
+          ip,
+          countryCode: cc,
+          countryName: isoCodeToSpanishName(cc),
+          flag: countryCodeToFlag(cc),
+          city: data.city || 'N/D',
+          region: data.region || '',
+          isp: orgName || 'Desconocido',
+          org: orgName || 'Desconocida',
+          asn,
+          latitude: latStr ? Number(latStr) : null,
+          longitude: lonStr ? Number(lonStr) : null,
+          source: 'ipinfo.io',
+        };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 5. Last-resort authoritative RIR geolocation via RIPEstat
+  try {
+    const res = await fetchWithTimeout(
+      `https://stat.ripe.net/data/rir-geo/data.json?resource=${encodeURIComponent(ip)}`,
+      { headers: { Accept: 'application/json' } },
+      4500
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        data?: { located_resources?: Array<{ location?: string }> };
       };
+      const cc = (json.data?.located_resources?.[0]?.location || '').trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(cc) && cc !== 'EU') {
+        return {
+          ...empty,
+          countryCode: cc,
+          countryName: isoCodeToSpanishName(cc),
+          flag: countryCodeToFlag(cc),
+          city: 'N/D',
+          source: 'ripestat',
+        };
+      }
     }
   } catch {
     // Return empty fallback
@@ -1344,9 +1470,20 @@ export async function runFullReconScan(
 
   if (assetType === 'domain') {
     dns = await fetchDnsAndEmail(target);
-    const publicIp = dns.a.find((ip) => isValidIpv4(ip) && !isPrivateOrReservedIpv4(ip));
+    let publicIp = dns.a.find((ip) => isValidIpv4(ip) && !isPrivateOrReservedIpv4(ip));
     if (dns.a.length > 0 && !publicIp) {
       throw new Error(`El dominio ${target} resuelve únicamente a direcciones IP privadas/reservadas (bloqueado por SSRF).`);
+    }
+    // Fallback to www.<domain> A record when apex domain has no direct A record
+    if (!publicIp && !target.startsWith('www.')) {
+      const wwwRes = await queryDoh(`www.${target}`, 'A');
+      const wwwIp = wwwRes.answers
+        .map((x) => x.data)
+        .find((ip) => isValidIpv4(ip) && !isPrivateOrReservedIpv4(ip));
+      if (wwwIp) {
+        publicIp = wwwIp;
+        dns.a.push(wwwIp);
+      }
     }
     primaryIp = publicIp || '';
   }
@@ -1501,6 +1638,17 @@ export async function runFullReconScan(
   }
 
   const bgp = await fetchBgpMetadata(primaryIp, isTorExit, ipFlaggedSources.size);
+
+  // Backfill ASN & Organization from authoritative RIPEstat BGP when geo provider lacked ASN metadata
+  if (geo.asn === 'N/D' && bgp.asns.length > 0) {
+    geo.asn = bgp.asns[0];
+  }
+  if ((geo.org === 'Desconocida' || !geo.org) && bgp.holder) {
+    geo.org = bgp.holder;
+    if (geo.isp === 'Desconocido' || !geo.isp) {
+      geo.isp = bgp.holder;
+    }
+  }
 
   const { factors, riskScore, riskGrade, threatVerdict } = calculateTenFactorScore({
     assetType,

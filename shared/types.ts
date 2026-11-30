@@ -37,7 +37,7 @@ export interface GeoAsnInfo {
   asn: string;
   latitude: number | null;
   longitude: number | null;
-  source: 'ipwho.is' | 'ipinfo.io' | 'fallback';
+  source: 'geojs.io' | 'ipwho.is' | 'ipinfo.io' | 'ripestat' | 'fallback';
 }
 
 export interface PortExposure {

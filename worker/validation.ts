@@ -14,6 +14,19 @@ export function countryCodeToFlag(code: string | null | undefined): string {
   );
 }
 
+export function isoCodeToSpanishName(code: string | null | undefined, fallbackName?: string): string {
+  const upper = (code || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(upper)) return fallbackName || 'Desconocido';
+  try {
+    const display = new Intl.DisplayNames(['es'], { type: 'region' });
+    const resolved = display.of(upper);
+    if (resolved && resolved !== upper) return resolved;
+  } catch {
+    // Fallback below
+  }
+  return fallbackName || upper;
+}
+
 export function isValidIpv4(ip: string): boolean {
   const m = IPV4_REGEX.exec(ip.trim());
   if (!m) return false;

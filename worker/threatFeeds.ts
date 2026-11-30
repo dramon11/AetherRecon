@@ -697,28 +697,93 @@ async function resolveIpCountryQuick(ip: string): Promise<{ code: string; name: 
   const cached = ipCountryCache.get(ip);
   if (cached) return cached;
 
+  // 1. GeoJS (Cloudflare-Workers-safe, no shared egress rate limit)
   try {
-    const res = await fetchWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`, {}, 3500);
+    const res = await fetchWithTimeout(
+      `https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`,
+      { headers: { Accept: 'application/json' } },
+      3500
+    );
     if (res.ok) {
-      const data = (await res.json()) as { success?: boolean; country_code?: string; country?: string };
-      if (data.success && data.country_code) {
-        const code = data.country_code.toUpperCase();
-        const name = isoCodeToSpanishName(code) || data.country || code;
-        const result = { code, name };
+      const data = (await res.json()) as { country_code?: string; country?: string };
+      const code = (data.country_code || '').trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(code) && code !== 'XX') {
+        const result = { code, name: isoCodeToSpanishName(code) || data.country || code };
         ipCountryCache.set(ip, result);
         return result;
       }
     }
   } catch {
-    // Fallback to ipinfo.io
+    // Fallback below
   }
 
+  // 2. RIPEstat MaxMind GeoLite
+  try {
+    const res = await fetchWithTimeout(
+      `https://stat.ripe.net/data/maxmind-geo-lite/data.json?resource=${encodeURIComponent(ip)}`,
+      { headers: { Accept: 'application/json' } },
+      3500
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        data?: { located_resources?: Array<{ locations?: Array<{ country?: string }> }> };
+      };
+      const code = (json.data?.located_resources?.[0]?.locations?.[0]?.country || '').trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(code) && code !== 'XX') {
+        const result = { code, name: isoCodeToSpanishName(code) };
+        ipCountryCache.set(ip, result);
+        return result;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 3. ipwho.is
+  try {
+    const res = await fetchWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`, {}, 3000);
+    if (res.ok) {
+      const data = (await res.json()) as { success?: boolean; country_code?: string; country?: string };
+      if (data.success && data.country_code && /^[A-Za-z]{2}$/.test(data.country_code)) {
+        const code = data.country_code.toUpperCase();
+        const result = { code, name: isoCodeToSpanishName(code) || data.country || code };
+        ipCountryCache.set(ip, result);
+        return result;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 4. ipinfo.io
   try {
     const res = await fetchWithTimeout(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, {}, 3000);
     if (res.ok) {
       const data = (await res.json()) as { country?: string };
       if (data.country && /^[A-Za-z]{2}$/.test(data.country)) {
         const code = data.country.toUpperCase();
+        const result = { code, name: isoCodeToSpanishName(code) };
+        ipCountryCache.set(ip, result);
+        return result;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 5. RIPEstat RIR-Geo authoritative fallback
+  try {
+    const res = await fetchWithTimeout(
+      `https://stat.ripe.net/data/rir-geo/data.json?resource=${encodeURIComponent(ip)}`,
+      { headers: { Accept: 'application/json' } },
+      3500
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        data?: { located_resources?: Array<{ location?: string }> };
+      };
+      const code = (json.data?.located_resources?.[0]?.location || '').trim().toUpperCase();
+      if (/^[A-Z]{2}$/.test(code) && code !== 'EU') {
         const result = { code, name: isoCodeToSpanishName(code) };
         ipCountryCache.set(ip, result);
         return result;
