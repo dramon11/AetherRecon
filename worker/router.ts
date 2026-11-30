@@ -23,6 +23,7 @@ import {
 import { analyzeNetFlowData, lookupCveDetails, runFullReconScan } from './osint.ts';
 import { getThreatsOverview, syncAllThreatFeeds } from './threatFeeds.ts';
 import { handleEnterpriseRoutes, recordAssetSnapshot } from './tprmRoutes.ts';
+import { handleAdminProviderRoutes } from './providerConfig.ts';
 
 const SESSION_COOKIE_NAME = 'aetherrecon_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -439,6 +440,9 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       if (auth.user.role !== 'admin') {
         return jsonResponse({ error: 'Acceso denegado: se requiere rol de Administrador.' }, 403);
       }
+
+      const providerResp = await handleAdminProviderRoutes(request, path, method, env, auth.user, logAudit);
+      if (providerResp) return providerResp;
 
       if (path === '/api/admin/users' && method === 'GET') {
         const rows = (

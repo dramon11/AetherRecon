@@ -13,6 +13,7 @@ import type {
   VendorTier,
 } from '../shared/types.ts';
 import type { WorkerEnv } from './types.ts';
+import { buildProviderUrl, getProviderById } from './providerConfig.ts';
 import { isPrivateOrReservedIpv4, isValidIpv4 } from './validation.ts';
 
 async function fetchTimed(url: string, init: RequestInit = {}, timeoutMs = 5500): Promise<Response> {
@@ -267,7 +268,7 @@ export async function fetchHttpSecurityAudit(
 // ====================================================
 // 2. RDAP / WHOIS + REAL DNSSEC VALIDATION
 // ====================================================
-export async function fetchRdapAndDnssec(domain: string): Promise<RdapDomainInfo> {
+export async function fetchRdapAndDnssec(domain: string, env?: WorkerEnv): Promise<RdapDomainInfo> {
   const fallback: RdapDomainInfo = {
     available: false,
     registrar: null,
@@ -280,13 +281,20 @@ export async function fetchRdapAndDnssec(domain: string): Promise<RdapDomainInfo
     statuses: [],
   };
 
+  const rdapCfg = env ? await getProviderById(env, 'rdap_org') : null;
+  const rdapEnabled = rdapCfg ? rdapCfg.enabled : true;
+  const rdapUrl = rdapCfg
+    ? buildProviderUrl(rdapCfg.endpointTemplate, { domain })
+    : `https://rdap.org/domain/${encodeURIComponent(domain)}`;
+
   const [rdapData, dsSigned] = await Promise.all([
     (async () => {
+      if (!rdapEnabled) return null;
       try {
         const res = await fetchTimed(
-          `https://rdap.org/domain/${encodeURIComponent(domain)}`,
+          rdapUrl,
           { headers: { Accept: 'application/rdap+json, application/json' } },
-          5500
+          rdapCfg?.timeoutMs || 5500
         );
         if (!res.ok) return null;
         return (await res.json()) as {
@@ -408,12 +416,16 @@ async function loadCisaKevCatalog(env: WorkerEnv): Promise<Record<string, KevCom
     // Continue to live fetch
   }
 
-  // Fetch official CISA KEV JSON feed
+  // Fetch official CISA KEV JSON feed (respecting admin provider override)
+  const kevCfg = await getProviderById(env, 'cisa_kev');
+  if (kevCfg && !kevCfg.enabled) {
+    return memoryKevMap || {};
+  }
   try {
     const res = await fetchTimed(
-      'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
+      kevCfg?.endpointTemplate || 'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
       {},
-      8000
+      kevCfg?.timeoutMs || 8000
     );
     if (res.ok) {
       const json = (await res.json()) as {
@@ -475,13 +487,14 @@ export async function enrichCvesWithKevAndEpss(
     loadCisaKevCatalog(env),
     (async (): Promise<Map<string, { epss: number; percentile: number }>> => {
       const result = new Map<string, { epss: number; percentile: number }>();
+      const epssCfg = await getProviderById(env, 'first_epss');
+      if (epssCfg && !epssCfg.enabled) return result;
       try {
         const query = uniqueCves.slice(0, 30).join(',');
-        const res = await fetchTimed(
-          `https://api.first.org/data/v1/epss?cve=${encodeURIComponent(query)}`,
-          {},
-          5500
-        );
+        const epssUrl = epssCfg
+          ? buildProviderUrl(epssCfg.endpointTemplate, { cve: query })
+          : `https://api.first.org/data/v1/epss?cve=${encodeURIComponent(query)}`;
+        const res = await fetchTimed(epssUrl, {}, epssCfg?.timeoutMs || 5500);
         if (!res.ok) return result;
         const json = (await res.json()) as {
           data?: Array<{ cve?: string; epss?: string; percentile?: string }>;

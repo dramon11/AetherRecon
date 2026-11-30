@@ -5,7 +5,10 @@ import type {
   ComplianceFramework,
   ReconAssetRecord,
   ReconPayload,
+  RemediationTask,
+  RiskGrade,
   SeverityLevel,
+  VendorRecord,
 } from '../../shared/types';
 
 function safeCell(value: unknown): string {
@@ -1768,6 +1771,808 @@ export async function exportAssetExcel(asset: ReconAssetRecord): Promise<void> {
     { sheet: 'Scoring', data: scoringSheet },
     { sheet: 'Cumplimiento', data: complianceSheet },
   ]).toFile(safeFilename(asset.target, 'xlsx'));
+}
+
+export interface TprmPortfolioExportInput {
+  vendors: VendorRecord[];
+  tasks: RemediationTask[];
+  assets: ReconAssetRecord[];
+}
+
+function gradeFromPortfolioScore(score: number): RiskGrade {
+  if (score >= 90) return 'A';
+  if (score >= 80) return 'B';
+  if (score >= 70) return 'C';
+  if (score >= 60) return 'D';
+  return 'F';
+}
+
+function computePortfolioCompliance(assets: ReconAssetRecord[]) {
+  const frameworks: ComplianceFramework[] = [
+    'ISO 27001:2022',
+    'NIST CSF 2.0',
+    'SOC 2',
+    'PCI-DSS 4.0',
+  ];
+  const assetsWithComp = assets.filter((a) => (a.payload?.compliance?.length ?? 0) > 0);
+  const byFramework = frameworks.map((fw) => {
+    const scores: number[] = [];
+    let passCount = 0;
+    let totalControls = 0;
+    for (const a of assetsWithComp) {
+      for (const c of a.payload?.compliance || []) {
+        if (c.framework === fw) {
+          scores.push(c.score);
+          totalControls += 1;
+          if (c.status === 'Cumple') passCount += 1;
+        }
+      }
+    }
+    const avg = scores.length ? Math.round(scores.reduce((x, y) => x + y, 0) / scores.length) : 0;
+    return { fw, avg, passCount, totalControls };
+  });
+  const globalComplianceAvg = byFramework.some((f) => f.totalControls > 0)
+    ? Math.round(
+        byFramework.filter((f) => f.totalControls > 0).reduce((s, f) => s + f.avg, 0) /
+          byFramework.filter((f) => f.totalControls > 0).length
+      )
+    : 0;
+  return { frameworks, assetsWithComp, byFramework, globalComplianceAvg };
+}
+
+export async function exportTprmPortfolioPdf({
+  vendors,
+  tasks,
+  assets,
+}: TprmPortfolioExportInput): Promise<void> {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const marginL = 16;
+  const contentW = pageW - marginL * 2;
+  const tableMargin = { top: 21, bottom: 21, left: marginL, right: marginL };
+
+  const now = new Date();
+  const shortDate = now.toLocaleDateString('es-ES', { year: 'numeric', month: 'short', day: '2-digit' });
+  const fullDate = now.toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' });
+  const reportId = `AR-TPRM-${now.toISOString().slice(0, 10).replace(/-/g, '')}`;
+
+  const criticalOrHighVendors = vendors.filter(
+    (v) => v.residualRiskLevel === 'Crítico' || v.residualRiskLevel === 'Alto'
+  ).length;
+  const openTasks = tasks.filter((t) => t.status === 'Abierto' || t.status === 'En remediación').length;
+  const overdueTasks = tasks.filter((t) => t.isOverdue).length;
+  const closedTasks = tasks.filter((t) => t.status === 'Mitigado' || t.status === 'Riesgo aceptado').length;
+  const totalKev = assets.reduce(
+    (acc, a) => acc + (a.payload?.cveIntel || []).filter((c) => c.inCisaKev).length,
+    0
+  );
+
+  const scoredVendors = vendors.filter((v) => v.technicalScore !== null);
+  const avgScore =
+    scoredVendors.length > 0
+      ? Math.round(scoredVendors.reduce((acc, v) => acc + (v.technicalScore || 0), 0) / scoredVendors.length)
+      : assets.length > 0
+        ? Math.round(assets.reduce((acc, a) => acc + a.riskScore, 0) / assets.length)
+        : 0;
+  const portfolioGrade = gradeFromPortfolioScore(avgScore);
+  const comp = computePortfolioCompliance(assets);
+
+  // =========================================================================
+  // PAGE 1 — PORTADA EJECUTIVA PORTAFOLIO TPRM, SLA & CUMPLIMIENTO
+  // =========================================================================
+  const heroH = 104;
+  doc.setFillColor(...PALETTE.obsidian);
+  doc.rect(0, 0, pageW, heroH, 'F');
+
+  doc.setDrawColor(...PALETTE.navyMid);
+  doc.setLineWidth(0.35);
+  for (let i = 0; i < 6; i++) {
+    doc.line(pageW - 72 + i * 14, 0, pageW, 72 - i * 14);
+  }
+  doc.circle(pageW - 22, 26, 36, 'S');
+  doc.circle(pageW - 22, 26, 22, 'S');
+
+  doc.setFillColor(...PALETTE.sapphire);
+  doc.rect(0, heroH, pageW, 1.3, 'F');
+
+  drawBrandEmblem(doc, marginL, 14, 11, true);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.setTextColor(...PALETTE.white);
+  doc.text('AetherRecon', marginL + 14, 20.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...PALETTE.lightMuted);
+  doc.text('Creado por Dionicio Hilario', marginL + 14, 25.2);
+
+  doc.setDrawColor(217, 119, 6);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(pageW - marginL - 48, 14.5, 48, 7.5, 1, 1, 'S');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(251, 191, 36);
+  doc.text('TLP:AMBER  ·  CONFIDENCIAL', pageW - marginL - 24, 19.3, { align: 'center' });
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...PALETTE.sapphireLight);
+  doc.text('GOBIERNO DE RIESGO DE TERCEROS (TPRM)  ·  PLAN SLA  ·  CUMPLIMIENTO', marginL, 46);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(22);
+  doc.setTextColor(...PALETTE.white);
+  doc.text('Informe Ejecutivo de Portafolio', marginL, 58);
+  doc.text('TPRM, Remediación y Cumplimiento', marginL, 67.5);
+
+  doc.setFillColor(...PALETTE.navyMid);
+  doc.roundedRect(marginL, 76, contentW, 17, 1.5, 1.5, 'F');
+  doc.setDrawColor(56, 189, 248);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(marginL, 76, contentW, 17, 1.5, 1.5, 'S');
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(...PALETTE.lightMuted);
+  doc.text('ALCANCE CONSOLIDADO DEL PORTAFOLIO', marginL + 5, 81.5);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.setTextColor(...PALETTE.white);
+  doc.text(
+    cleanPdfText(`${vendors.length} Proveedor(es)  ·  ${assets.length} Activo(s)  ·  ${tasks.length} Tarea(s) SLA`),
+    marginL + 5,
+    88.8
+  );
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...PALETTE.sapphireLight);
+  doc.text(shortDate, marginL + contentW - 5, 88.5, { align: 'right' });
+
+  // Executive Portfolio Rating Hero Card
+  const cardY = 114;
+  const cardH = 54;
+  doc.setFillColor(...PALETTE.white);
+  doc.setDrawColor(...PALETTE.borderMid);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(marginL, cardY, contentW, cardH, 2, 2, 'FD');
+
+  const splitX = marginL + contentW * 0.65;
+  doc.setDrawColor(...PALETTE.hairline);
+  doc.setLineWidth(0.3);
+  doc.line(splitX, cardY + 6, splitX, cardY + cardH - 6);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...PALETTE.sapphire);
+  doc.text('RESUMEN DE EXPOSICIÓN DEL PORTAFOLIO', marginL + 6, cardY + 8.5);
+
+  const summaryRows: Array<[string, string, RGB]> = [
+    ['Proveedores Registrados:', `${vendors.length} (${criticalOrHighVendors} en riesgo residual Alto/Crítico)`, criticalOrHighVendors > 0 ? PALETTE.crimson : PALETTE.emerald],
+    ['Plan de Remediación SLA:', `${openTasks} abierta(s) · ${overdueTasks} vencida(s) · ${closedTasks} cerrada(s)`, overdueTasks > 0 ? PALETTE.crimson : PALETTE.slateInk],
+    ['Cumplimiento Consolidado:', `${comp.globalComplianceAvg}% promedio en 4 marcos (${comp.assetsWithComp.length} activos)`, scoreColorRgb(comp.globalComplianceAvg)],
+    ['Vulnerabilidades CISA KEV:', totalKev > 0 ? `${totalKev} CVE(s) con explotación activa` : '0 CVEs KEV detectados', totalKev > 0 ? PALETTE.crimson : PALETTE.emerald],
+    ['Estado Ejecutivo:', avgScore >= 80 && overdueTasks === 0 ? 'Bajo control operativo' : 'Requiere seguimiento de remediación SLA', scoreColorRgb(avgScore)],
+  ];
+
+  let sRowY = cardY + 16.5;
+  for (const [lbl, val, col] of summaryRows) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(...PALETTE.muted);
+    doc.text(lbl, marginL + 6, sRowY);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.1);
+    doc.setTextColor(...col);
+    doc.text(cleanPdfText(val).slice(0, 48), marginL + 44, sRowY);
+    sRowY += 7.2;
+  }
+
+  const gaugeCx = splitX + (marginL + contentW - splitX) / 2;
+  drawExecutiveScoreGauge(doc, gaugeCx, cardY + 25.5, 16, avgScore, portfolioGrade);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.4);
+  doc.setTextColor(...scoreColorRgb(avgScore));
+  doc.text(postureLabel(avgScore), gaugeCx, cardY + 48.2, { align: 'center' });
+
+  // 6 KPI Cards
+  const kpiY = 176;
+  const kpiGap = 3.2;
+  const kpiW = (contentW - kpiGap * 5) / 6;
+  const kpiH = 23;
+  const kpiItems: Array<{ label: string; value: string; sub: string; accent: RGB }> = [
+    { label: 'Proveedores', value: String(vendors.length), sub: 'Perfilados TPRM', accent: PALETTE.sapphire },
+    { label: 'Alto / Crítico', value: String(criticalOrHighVendors), sub: 'Riesgo Residual', accent: criticalOrHighVendors > 0 ? PALETTE.crimson : PALETTE.emerald },
+    { label: 'SLA Vencidas', value: String(overdueTasks), sub: `de ${tasks.length} tareas`, accent: overdueTasks > 0 ? PALETTE.crimson : PALETTE.emerald },
+    { label: 'Activos', value: String(assets.length), sub: 'En Inventario', accent: PALETTE.sapphire },
+    { label: 'CVEs KEV', value: String(totalKev), sub: 'Explotación Activa', accent: totalKev > 0 ? PALETTE.crimson : PALETTE.emerald },
+    { label: 'Cumplimiento', value: `${comp.globalComplianceAvg}%`, sub: '4 Marcos GRC', accent: scoreColorRgb(comp.globalComplianceAvg) },
+  ];
+
+  kpiItems.forEach((item, idx) => {
+    const x = marginL + idx * (kpiW + kpiGap);
+    doc.setFillColor(...PALETTE.iceSurface);
+    doc.setDrawColor(...PALETTE.hairline);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(x, kpiY, kpiW, kpiH, 1.5, 1.5, 'FD');
+    doc.setFillColor(...item.accent);
+    doc.rect(x + 0.4, kpiY, kpiW - 0.8, 1.1, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13.5);
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(item.value, x + kpiW / 2, kpiY + 11.2, { align: 'center' });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.5);
+    doc.setTextColor(...PALETTE.graphite);
+    doc.text(item.label, x + kpiW / 2, kpiY + 16.4, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.9);
+    doc.setTextColor(...(item.accent === PALETTE.crimson ? PALETTE.crimson : PALETTE.muted));
+    doc.text(item.sub.slice(0, 18), x + kpiW / 2, kpiY + 20.4, { align: 'center' });
+  });
+
+  // Document Control Panel
+  const metaY = 208;
+  doc.setFillColor(...PALETTE.iceSurface);
+  doc.setDrawColor(...PALETTE.hairline);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(marginL, metaY, contentW, 46, 1.8, 1.8, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...PALETTE.sapphire);
+  doc.text('CONTROL DOCUMENTAL Y METODOLOGÍA TPRM', marginL + 6, metaY + 8);
+
+  const metaRows: Array<[string, string, string, string]> = [
+    ['ID de Reporte:', reportId, 'Modelo TPRM:', 'Riesgo Inherente (Tier+Datos) vs. Residual'],
+    ['Fecha de Emisión:', fullDate, 'Marcos GRC:', 'ISO 27001 · NIST CSF 2.0 · SOC 2 · PCI-DSS 4.0'],
+    ['Clasificación:', 'TLP:AMBER · Uso Restringido', 'Cuestionario:', '8 controles críticos de ciberseguridad'],
+  ];
+  let mY = metaY + 16.5;
+  for (const [l1, v1, l2, v2] of metaRows) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.4);
+    doc.setTextColor(...PALETTE.muted);
+    doc.text(l1, marginL + 6, mY);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(cleanPdfText(v1), marginL + 31, mY);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(...PALETTE.muted);
+    doc.text(l2, marginL + contentW * 0.46, mY);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(cleanPdfText(v2), marginL + contentW * 0.46 + 24, mY);
+    mY += 9;
+  }
+
+  // Cover footer
+  doc.setDrawColor(...PALETTE.hairline);
+  doc.setLineWidth(0.3);
+  doc.line(marginL, pageH - 22, marginL + contentW, pageH - 22);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...PALETTE.slateInk);
+  doc.text('AetherRecon Enterprise Platform', marginL, pageH - 16);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.6);
+  doc.setTextColor(...PALETTE.muted);
+  doc.text('Creado por Dionicio Hilario', marginL, pageH - 11.5);
+  doc.text(
+    'Informe ejecutivo consolidado para Comité de Riesgos, Auditoría Interna y Dirección de Seguridad.',
+    pageW - marginL,
+    pageH - 13.5,
+    { align: 'right' }
+  );
+
+  // =========================================================================
+  // PAGE 2 — 01. MATRIZ DE CALOR 3x3 & 02. INVENTARIO DE PROVEEDORES TPRM
+  // =========================================================================
+  doc.addPage();
+  let y = 24;
+  y = drawSectionHeading(
+    doc,
+    '01',
+    'Matriz de Calor de Riesgo TPRM (3x3 Heatmap)',
+    'Distribución de proveedores por criticidad de negocio (Tier) y fortaleza de controles técnicos/cuestionario',
+    y,
+    marginL,
+    contentW
+  );
+
+  // Build 3x3 Heatmap grid
+  const tiers: Array<{ key: VendorRecord['tier']; label: string }> = [
+    { key: 'Tier 1', label: 'Tier 1 (Crítico)' },
+    { key: 'Tier 2', label: 'Tier 2 (Importante)' },
+    { key: 'Tier 3', label: 'Tier 3 (Operativo)' },
+  ];
+  const colHeaders = ['Controles Sólidos (>=80%)', 'Controles Moderados (60-79%)', 'Controles Débiles (<60%)'];
+  const cellTints: RGB[][] = [
+    [PALETTE.amberBg, PALETTE.orangeBg, PALETTE.crimsonBg],
+    [PALETTE.emeraldBg, PALETTE.amberBg, PALETTE.orangeBg],
+    [PALETTE.emeraldBg, PALETTE.emeraldBg, PALETTE.amberBg],
+  ];
+  const cellTextColors: RGB[][] = [
+    [PALETTE.amber, PALETTE.orange, PALETTE.crimson],
+    [PALETTE.emerald, PALETTE.amber, PALETTE.orange],
+    [PALETTE.emerald, PALETTE.emerald, PALETTE.amber],
+  ];
+
+  const rowLabelW = 36;
+  const colW = (contentW - rowLabelW) / 3;
+  const cellH = 17;
+
+  // Column Headers
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.3);
+  doc.setTextColor(...PALETTE.muted);
+  colHeaders.forEach((h, cIdx) => {
+    doc.text(h, marginL + rowLabelW + cIdx * colW + colW / 2, y + 3.5, { align: 'center' });
+  });
+  y += 6;
+
+  tiers.forEach((tier, rIdx) => {
+    const rowY = y + rIdx * (cellH + 2);
+    doc.setFillColor(...PALETTE.iceSurface);
+    doc.setDrawColor(...PALETTE.hairline);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(marginL, rowY, rowLabelW - 2, cellH, 1.2, 1.2, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(tier.label, marginL + (rowLabelW - 2) / 2, rowY + cellH / 2 + 1, { align: 'center' });
+
+    for (let cIdx = 0; cIdx < 3; cIdx++) {
+      const matched = vendors.filter((v) => {
+        if (v.tier !== tier.key) return false;
+        const effectiveScore = v.technicalScore !== null ? Math.round((v.technicalScore + v.questionnaireScore) / 2) : v.questionnaireScore;
+        if (cIdx === 0) return effectiveScore >= 80;
+        if (cIdx === 1) return effectiveScore >= 60 && effectiveScore < 80;
+        return effectiveScore < 60;
+      });
+      const cx = marginL + rowLabelW + cIdx * colW;
+      doc.setFillColor(...cellTints[rIdx][cIdx]);
+      doc.setDrawColor(...PALETTE.hairline);
+      doc.roundedRect(cx, rowY, colW - 2, cellH, 1.2, 1.2, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(12);
+      doc.setTextColor(...cellTextColors[rIdx][cIdx]);
+      doc.text(String(matched.length), cx + 4, rowY + 7.5);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.6);
+      doc.setTextColor(...PALETTE.graphite);
+      const names = matched.length
+        ? cleanPdfText(matched.slice(0, 2).map((m) => m.name).join(', ') + (matched.length > 2 ? ` +${matched.length - 2}` : ''))
+        : 'Sin proveedores';
+      doc.text(names.slice(0, 32), cx + 4, rowY + 13.5);
+    }
+  });
+
+  y += tiers.length * (cellH + 2) + 8;
+
+  // 02. Vendors Table
+  y = ensurePageSpace(doc, y, 54);
+  y = drawSectionHeading(
+    doc,
+    '02',
+    `Inventario de Proveedores TPRM (${vendors.length})`,
+    'Evaluación técnica consolidada, cuestionario de seguridad y cálculo de riesgo inherente vs. residual',
+    y,
+    marginL,
+    contentW
+  );
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Proveedor', 'Tier', 'País', 'Datos', 'Técnico', 'Cuest.', 'Inherente', 'Residual', 'Nivel']],
+    body: vendors.length
+      ? vendors.map((v) => [
+          cleanPdfText(v.name),
+          v.tier,
+          cleanPdfText(v.countryName || v.countryCode || 'N/D'),
+          cleanPdfText(v.dataClassification),
+          v.technicalScore !== null ? `${v.technicalScore}% (${v.technicalGrade})` : 'Sin activos',
+          `${v.questionnaireScore}%`,
+          `${v.inherentRiskScore}/100`,
+          `${v.residualRiskScore}/100`,
+          cleanPdfText(v.residualRiskLevel),
+        ])
+      : [['Sin proveedores registrados en el portafolio', '-', '-', '-', '-', '-', '-', '-', '-']],
+    theme: 'plain',
+    headStyles: {
+      fillColor: PALETTE.obsidian,
+      textColor: PALETTE.white,
+      fontSize: 7.4,
+      fontStyle: 'bold',
+      cellPadding: 2.4,
+    },
+    bodyStyles: {
+      fontSize: 7.2,
+      textColor: PALETTE.graphite,
+      cellPadding: 2.3,
+      lineColor: PALETTE.hairline,
+      lineWidth: { bottom: 0.2 },
+    },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    columnStyles: {
+      0: { cellWidth: 36, fontStyle: 'bold', textColor: PALETTE.slateInk },
+      1: { cellWidth: 14, halign: 'center', fontStyle: 'bold' },
+      2: { cellWidth: 24 },
+      3: { cellWidth: 20 },
+      4: { cellWidth: 21, halign: 'center', fontStyle: 'bold' },
+      5: { cellWidth: 14, halign: 'center' },
+      6: { cellWidth: 16, halign: 'center' },
+      7: { cellWidth: 16, halign: 'center', fontStyle: 'bold' },
+      8: { cellWidth: 17, halign: 'center', fontStyle: 'bold' },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 8) {
+        data.cell.styles.textColor = severityColorRgb(String(data.cell.raw));
+      }
+    },
+    margin: tableMargin,
+  });
+
+  // =========================================================================
+  // SECTION 03 — PLAN DE REMEDIACIÓN & SLA
+  // =========================================================================
+  y = getLastTableY(doc, y) + 10;
+  y = ensurePageSpace(doc, y, 56);
+  y = drawSectionHeading(
+    doc,
+    '03',
+    `Plan de Remediación y Cumplimiento de SLAs (${tasks.length})`,
+    'Seguimiento operativo de brechas técnicas, responsables, fechas límite y evidencia de cierre',
+    y,
+    marginL,
+    contentW
+  );
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Severidad', 'Acción / Hallazgo', 'Proveedor / Activo', 'Marco', 'Estado', 'Vence SLA', 'Responsable / Evidencia']],
+    body: tasks.length
+      ? tasks.map((t) => [
+          cleanPdfText(t.severity),
+          cleanPdfText(t.title),
+          cleanPdfText(t.vendorName || t.target || 'General'),
+          cleanPdfText(t.frameworkRef || '-'),
+          cleanPdfText(t.status),
+          `${t.dueDate}${t.isOverdue ? ' (VENCIDA)' : ''}`,
+          cleanPdfText(t.evidenceNotes || t.assignee || 'Sin asignar'),
+        ])
+      : [['Info', 'No hay tareas de remediación registradas', '-', '-', '-', '-', '-']],
+    theme: 'plain',
+    headStyles: {
+      fillColor: PALETTE.obsidian,
+      textColor: PALETTE.white,
+      fontSize: 7.3,
+      fontStyle: 'bold',
+      cellPadding: 2.3,
+    },
+    bodyStyles: {
+      fontSize: 7.1,
+      textColor: PALETTE.graphite,
+      cellPadding: 2.2,
+      lineColor: PALETTE.hairline,
+      lineWidth: { bottom: 0.2 },
+    },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    columnStyles: {
+      0: { cellWidth: 16, halign: 'center', fontStyle: 'bold' },
+      1: { cellWidth: 42, fontStyle: 'bold', textColor: PALETTE.slateInk },
+      2: { cellWidth: 26 },
+      3: { cellWidth: 22 },
+      4: { cellWidth: 20, halign: 'center', fontStyle: 'bold' },
+      5: { cellWidth: 22, halign: 'center', fontStyle: 'bold' },
+      6: { cellWidth: 'auto' },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body') {
+        if (data.column.index === 0) {
+          data.cell.styles.textColor = severityColorRgb(String(data.cell.raw));
+        }
+        if (data.column.index === 5 && String(data.cell.raw).includes('VENCIDA')) {
+          data.cell.styles.textColor = PALETTE.crimson;
+        }
+      }
+    },
+    margin: tableMargin,
+  });
+
+  // =========================================================================
+  // SECTION 04 — CUMPLIMIENTO NORMATIVO CONSOLIDADO
+  // =========================================================================
+  y = getLastTableY(doc, y) + 10;
+  y = ensurePageSpace(doc, y, 72);
+  y = drawSectionHeading(
+    doc,
+    '04',
+    'Mapa de Cumplimiento Normativo Consolidado',
+    'Alineación del portafolio frente a ISO 27001:2022, NIST CSF 2.0, SOC 2 y PCI-DSS 4.0',
+    y,
+    marginL,
+    contentW
+  );
+
+  // 4 Executive Framework Cards
+  const fwGap = 3.5;
+  const fwW = (contentW - fwGap * 3) / 4;
+  const fwH = 22;
+  comp.byFramework.forEach((fwItem, idx) => {
+    const [fr, fg, fb] = scoreColorRgb(fwItem.avg);
+    const bx = marginL + idx * (fwW + fwGap);
+    doc.setFillColor(...PALETTE.iceSurface);
+    doc.setDrawColor(...PALETTE.hairline);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(bx, y, fwW, fwH, 1.5, 1.5, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.4);
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(fwItem.fw, bx + 3.5, y + 6);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12);
+    doc.setTextColor(fr, fg, fb);
+    doc.text(fwItem.totalControls > 0 ? `${fwItem.avg}%` : 'N/D', bx + 3.5, y + 13.2);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.setTextColor(...PALETTE.muted);
+    doc.text(`${fwItem.passCount}/${fwItem.totalControls} cumple`, bx + fwW - 3.5, y + 13, { align: 'right' });
+
+    const barW = fwW - 7;
+    doc.setFillColor(...PALETTE.hairline);
+    doc.roundedRect(bx + 3.5, y + 16.5, barW, 2.3, 0.7, 0.7, 'F');
+    if (fwItem.totalControls > 0) {
+      doc.setFillColor(fr, fg, fb);
+      doc.roundedRect(bx + 3.5, y + 16.5, Math.max(1.5, (barW * fwItem.avg) / 100), 2.3, 0.7, 0.7, 'F');
+    }
+  });
+
+  y += fwH + 6;
+
+  // Per-Asset Compliance Matrix Table
+  autoTable(doc, {
+    startY: y,
+    head: [['Activo Evaluado', 'País', 'Grado', 'ISO 27001', 'NIST CSF 2.0', 'SOC 2', 'PCI-DSS 4.0']],
+    body: comp.assetsWithComp.length
+      ? comp.assetsWithComp.map((a) => {
+          const fwAvg = (fw: ComplianceFramework) => {
+            const list = (a.payload?.compliance || []).filter((c) => c.framework === fw);
+            if (!list.length) return 'N/D';
+            const avg = Math.round(list.reduce((acc, c) => acc + c.score, 0) / list.length);
+            return `${avg}%`;
+          };
+          return [
+            cleanPdfText(a.target),
+            cleanPdfText(a.countryName || a.countryCode || 'N/D'),
+            `${a.riskGrade} (${a.riskScore}%)`,
+            fwAvg('ISO 27001:2022'),
+            fwAvg('NIST CSF 2.0'),
+            fwAvg('SOC 2'),
+            fwAvg('PCI-DSS 4.0'),
+          ];
+        })
+      : [['Re-escanea los activos para generar el mapa de cumplimiento normativo', '-', '-', '-', '-', '-', '-']],
+    theme: 'plain',
+    headStyles: {
+      fillColor: PALETTE.slateInk,
+      textColor: PALETTE.white,
+      fontSize: 7.5,
+      fontStyle: 'bold',
+      cellPadding: 2.4,
+    },
+    bodyStyles: {
+      fontSize: 7.3,
+      textColor: PALETTE.graphite,
+      cellPadding: 2.3,
+      lineColor: PALETTE.hairline,
+      lineWidth: { bottom: 0.2 },
+    },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    columnStyles: {
+      0: { cellWidth: 48, fontStyle: 'bold', textColor: PALETTE.slateInk },
+      1: { cellWidth: 32 },
+      2: { cellWidth: 22, halign: 'center', fontStyle: 'bold' },
+      3: { cellWidth: 19, halign: 'center', fontStyle: 'bold' },
+      4: { cellWidth: 19, halign: 'center', fontStyle: 'bold' },
+      5: { cellWidth: 19, halign: 'center', fontStyle: 'bold' },
+      6: { cellWidth: 19, halign: 'center', fontStyle: 'bold' },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index >= 3) {
+        const raw = String(data.cell.raw);
+        if (raw.endsWith('%')) {
+          const num = Number.parseInt(raw, 10);
+          if (!Number.isNaN(num)) data.cell.styles.textColor = scoreColorRgb(num);
+        }
+      }
+    },
+    margin: tableMargin,
+  });
+
+  applyRunningChrome(doc, 'Portafolio TPRM, SLA & Cumplimiento', reportId, shortDate, marginL, contentW);
+  doc.save(safeFilename('Portafolio_TPRM_SLA_Cumplimiento', 'pdf'));
+}
+
+export async function exportTprmPortfolioExcel({
+  vendors,
+  tasks,
+  assets,
+}: TprmPortfolioExportInput): Promise<void> {
+  const comp = computePortfolioCompliance(assets);
+  const criticalOrHighVendors = vendors.filter(
+    (v) => v.residualRiskLevel === 'Crítico' || v.residualRiskLevel === 'Alto'
+  ).length;
+  const overdueTasks = tasks.filter((t) => t.isOverdue).length;
+  const openTasks = tasks.filter((t) => t.status === 'Abierto' || t.status === 'En remediación').length;
+  const scoredVendors = vendors.filter((v) => v.technicalScore !== null);
+  const avgTech = scoredVendors.length
+    ? Math.round(scoredVendors.reduce((s, v) => s + (v.technicalScore || 0), 0) / scoredVendors.length)
+    : assets.length
+      ? Math.round(assets.reduce((s, a) => s + a.riskScore, 0) / assets.length)
+      : 0;
+
+  // Sheet 1: Resumen_Ejecutivo
+  const resumenSheet: ExcelRow[] = [
+    headerRow(['Indicador de Portafolio TPRM / GRC', 'Valor']),
+    [{ value: 'Plataforma' }, { value: 'AetherRecon — Creado por Dionicio Hilario' }],
+    [{ value: 'Fecha de Generación' }, { value: new Date().toISOString() }],
+    [{ value: 'Proveedores Registrados' }, { value: vendors.length }],
+    [{ value: 'Proveedores Riesgo Residual Alto/Crítico' }, { value: criticalOrHighVendors }],
+    [{ value: 'Puntaje Técnico Promedio Portafolio (%)' }, { value: avgTech }],
+    [{ value: 'Grado Consolidado Portafolio' }, { value: gradeFromPortfolioScore(avgTech) }],
+    [{ value: 'Activos en Inventario' }, { value: assets.length }],
+    [{ value: 'Total Tareas SLA' }, { value: tasks.length }],
+    [{ value: 'Tareas SLA Abiertas / En Remediación' }, { value: openTasks }],
+    [{ value: 'Tareas SLA Vencidas' }, { value: overdueTasks }],
+    ...comp.byFramework.map((f) => [
+      { value: `Cumplimiento ${f.fw} (%)` },
+      { value: f.totalControls > 0 ? f.avg : 'N/D' },
+    ]),
+  ];
+
+  // Sheet 2: Proveedores_TPRM
+  const proveedoresSheet: ExcelRow[] = [
+    headerRow([
+      'Proveedor',
+      'Tier',
+      'Categoría',
+      'Clasificación Datos',
+      'País',
+      'Contacto',
+      'Correo Contacto',
+      'Puntaje Técnico (%)',
+      'Grado Técnico',
+      'Cuestionario (%)',
+      'Riesgo Inherente',
+      'Riesgo Residual',
+      'Nivel Residual',
+      'Activos Vinculados',
+      'Tareas Abiertas',
+      'CVEs KEV',
+      'Notas',
+    ]),
+    ...(vendors.length
+      ? vendors.map((v) => [
+          { value: safeCell(v.name) },
+          { value: safeCell(v.tier) },
+          { value: safeCell(v.category) },
+          { value: safeCell(v.dataClassification) },
+          { value: safeCell(`${v.countryName}${v.countryCode ? ` (${v.countryCode})` : ''}`) },
+          { value: safeCell(v.contactName || '') },
+          { value: safeCell(v.contactEmail || '') },
+          { value: v.technicalScore !== null ? v.technicalScore : 'N/D' },
+          { value: safeCell(v.technicalGrade || 'N/D') },
+          { value: v.questionnaireScore },
+          { value: v.inherentRiskScore },
+          { value: v.residualRiskScore },
+          { value: safeCell(v.residualRiskLevel) },
+          { value: safeCell(v.linkedAssets.map((a) => a.target).join('; ')) },
+          { value: v.openTasksCount },
+          { value: v.kevCount },
+          { value: safeCell(v.notes || '') },
+        ])
+      : [[{ value: 'Sin proveedores registrados' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }]]),
+  ];
+
+  // Sheet 3: Plan_SLA
+  const slaSheet: ExcelRow[] = [
+    headerRow([
+      'Severidad',
+      'Título / Acción',
+      'Estado',
+      'SLA Vencida',
+      'Fecha Límite SLA',
+      'Marco Normativo',
+      'Proveedor',
+      'Activo / Objetivo',
+      'Responsable',
+      'Descripción',
+      'Evidencia de Cierre',
+    ]),
+    ...(tasks.length
+      ? tasks.map((t) => [
+          { value: safeCell(t.severity) },
+          { value: safeCell(t.title) },
+          { value: safeCell(t.status) },
+          { value: t.isOverdue ? 'SI' : 'NO' },
+          { value: safeCell(t.dueDate) },
+          { value: safeCell(t.frameworkRef || '') },
+          { value: safeCell(t.vendorName || '') },
+          { value: safeCell(t.target || '') },
+          { value: safeCell(t.assignee || '') },
+          { value: safeCell(t.description || '') },
+          { value: safeCell(t.evidenceNotes || '') },
+        ])
+      : [[{ value: 'Sin tareas SLA' }, { value: '' }, { value: '' }, { value: 'NO' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }]]),
+  ];
+
+  // Sheet 4: Cumplimiento
+  const complianceRows: ExcelRow[] = [
+    headerRow(['Activo', 'País', 'Marco', 'Control ID', 'Nombre Control', 'Puntaje (%)', 'Estado', 'Evidencia / Brecha']),
+  ];
+  for (const a of comp.assetsWithComp) {
+    for (const c of a.payload?.compliance || []) {
+      complianceRows.push([
+        { value: safeCell(a.target) },
+        { value: safeCell(a.countryName || a.countryCode || 'N/D') },
+        { value: safeCell(c.framework) },
+        { value: safeCell(c.controlId) },
+        { value: safeCell(c.controlName) },
+        { value: c.score },
+        { value: safeCell(c.status) },
+        { value: safeCell(c.gapSummary) },
+      ]);
+    }
+  }
+  if (complianceRows.length === 1) {
+    complianceRows.push([
+      { value: 'Re-escanea activos para generar controles de cumplimiento' },
+      { value: '' },
+      { value: '' },
+      { value: '' },
+      { value: '' },
+      { value: 0 },
+      { value: 'N/D' },
+      { value: '' },
+    ]);
+  }
+
+  // Sheet 5: Activos_Portafolio
+  const assetsSheet: ExcelRow[] = [
+    headerRow(['Activo', 'Tipo', 'Etiqueta TPRM', 'País', 'IP Primaria', 'Puntaje', 'Grado', 'Veredicto', 'Puertos', 'CVEs', 'Takeovers', 'IOCs']),
+    ...(assets.length
+      ? assets.map((a) => [
+          { value: safeCell(a.target) },
+          { value: a.assetType.toUpperCase() },
+          { value: safeCell(a.ownershipTag) },
+          { value: safeCell(`${a.countryName}${a.countryCode ? ` (${a.countryCode})` : ''}`) },
+          { value: safeCell(a.primaryIp || 'N/D') },
+          { value: a.riskScore },
+          { value: safeCell(a.riskGrade) },
+          { value: safeCell(a.threatVerdict) },
+          { value: a.openPortsCount },
+          { value: a.cveCount },
+          { value: a.takeoverRiskCount },
+          { value: a.iocCount },
+        ])
+      : [[{ value: 'Sin activos' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: 0 }, { value: '' }, { value: '' }, { value: 0 }, { value: 0 }, { value: 0 }, { value: 0 }]]),
+  ];
+
+  await writeXlsxFile([
+    { sheet: 'Resumen_Ejecutivo', data: resumenSheet },
+    { sheet: 'Proveedores_TPRM', data: proveedoresSheet },
+    { sheet: 'Plan_SLA', data: slaSheet },
+    { sheet: 'Cumplimiento', data: complianceRows },
+    { sheet: 'Activos_Portafolio', data: assetsSheet },
+  ]).toFile(safeFilename('Portafolio_TPRM_SLA_Cumplimiento', 'xlsx'));
 }
 
 // Re-export unused type guard helper for strict TS cleanliness if needed

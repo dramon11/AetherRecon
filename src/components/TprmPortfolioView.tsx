@@ -7,6 +7,8 @@ import {
   ClipboardCheck,
   Clock,
   Edit3,
+  FileSpreadsheet,
+  FileText,
   Flame,
   Loader2,
   Plus,
@@ -27,6 +29,7 @@ import type {
   VendorTier,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { exportTprmPortfolioExcel, exportTprmPortfolioPdf } from '../lib/exports';
 import { CountryFlag } from './CountryFlag';
 import { ScoreGauge, scoreBarBg, severityTextClass } from './ScoreGauge';
 
@@ -68,6 +71,8 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
   const [fullAssets, setFullAssets] = useState<ReconAssetRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   // Vendor Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -291,9 +296,27 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
     };
   }, [fullAssets]);
 
+  const handleExportPdf = async () => {
+    setExportingPdf(true);
+    try {
+      await exportTprmPortfolioPdf({ vendors, tasks, assets: fullAssets });
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    setExportingExcel(true);
+    try {
+      await exportTprmPortfolioExcel({ vendors, tasks, assets: fullAssets });
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
         <div>
           <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
             Portafolio TPRM, SLA &amp; Cumplimiento
@@ -303,27 +326,49 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
           </p>
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-900 p-1 shrink-0">
-          {(
-            [
-              { id: 'vendors', label: 'Proveedores & Heatmap' },
-              { id: 'remediation', label: `Plan SLA (${tasks.length})` },
-              { id: 'compliance', label: 'Cumplimiento' },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setSubTab(t.id)}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                subTab === t.id
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={loading || exportingPdf}
+            onClick={handleExportPdf}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <FileText className="h-3.5 w-3.5 text-rose-500" />
+            {exportingPdf ? 'Generando PDF...' : 'Exportar PDF'}
+          </button>
+
+          <button
+            type="button"
+            disabled={loading || exportingExcel}
+            onClick={handleExportExcel}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-500" />
+            {exportingExcel ? 'Generando...' : 'Exportar Excel (5 hojas)'}
+          </button>
+
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-900 p-1">
+            {(
+              [
+                { id: 'vendors', label: 'Proveedores & Heatmap' },
+                { id: 'remediation', label: `Plan SLA (${tasks.length})` },
+                { id: 'compliance', label: 'Cumplimiento' },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSubTab(t.id)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  subTab === t.id
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 

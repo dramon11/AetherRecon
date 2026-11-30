@@ -5,11 +5,14 @@ import type {
   CveDetailResponse,
   DataClassification,
   NetFlowAnalysisResponse,
+  OsintProviderConfig,
+  OsintProviderTestResult,
   OwnershipTag,
   ReconAssetRecord,
   RemediationSeverity,
   RemediationStatus,
   RemediationTask,
+  SecretServiceStatus,
   ThreatsOverviewResponse,
   UserRole,
   VendorQuestionnaireItem,
@@ -273,5 +276,40 @@ export const api = {
   deleteRemediationTask: (id: string) =>
     apiFetch<{ ok: boolean; deletedId: string }>(`/api/remediation/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+
+  // Admin OSINT API Providers Management
+  adminGetProviders: () =>
+    apiFetch<{ providers: OsintProviderConfig[]; secrets: SecretServiceStatus[] }>('/api/admin/providers'),
+
+  adminUpdateProvider: (
+    id: string,
+    payload: {
+      endpointTemplate?: string;
+      enabled?: boolean;
+      priority?: number;
+      timeoutMs?: number;
+    }
+  ) =>
+    apiFetch<{ provider: OsintProviderConfig; providers: OsintProviderConfig[] }>(
+      `/api/admin/providers/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  adminTestProvider: (id: string, endpointTemplate?: string) =>
+    apiFetch<{ result: OsintProviderTestResult }>(
+      `/api/admin/providers/${encodeURIComponent(id)}/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(endpointTemplate ? { endpointTemplate } : {}),
+      }
+    ),
+
+  adminResetProviders: () =>
+    apiFetch<{ providers: OsintProviderConfig[] }>('/api/admin/providers/reset', {
+      method: 'POST',
     }),
 };

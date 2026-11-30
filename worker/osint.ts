@@ -42,6 +42,11 @@ import {
   fetchHttpSecurityAudit,
   fetchRdapAndDnssec,
 } from './enterpriseOsint.ts';
+import {
+  buildProviderUrl,
+  getProviderById,
+  getProvidersByCategory,
+} from './providerConfig.ts';
 
 // Port risk classification catalog
 const PORT_CATALOG: Record<number, { service: string; risk: SeverityLevel; note: string }> = {
@@ -94,17 +99,27 @@ const TAKEOVER_FINGERPRINTS: Array<{ provider: string; patterns: string[] }> = [
   { provider: 'WP Engine', patterns: ['.wpengine.com'] },
 ];
 
-async function queryDoh(name: string, type: string): Promise<{ status: number; answers: Array<{ data: string; type: number }> }> {
-  // Prefer dns.google first on Cloudflare Workers to avoid Cloudflare-to-Cloudflare edge quirks,
-  // with cloudflare-dns.com as immediate fallback.
-  const urls = [
-    `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
-    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`,
-  ];
+async function queryDoh(
+  name: string,
+  type: string,
+  env?: WorkerEnv
+): Promise<{ status: number; answers: Array<{ data: string; type: number }> }> {
+  const dynamicProviders = env ? await getProvidersByCategory(env, 'doh') : [];
+  const entries =
+    dynamicProviders.length > 0
+      ? dynamicProviders.map((p) => ({
+          url: buildProviderUrl(p.endpointTemplate, { domain: name, type }),
+          timeoutMs: p.timeoutMs,
+        }))
+      : [
+          { url: `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`, timeoutMs: 4500 },
+          { url: `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`, timeoutMs: 4500 },
+        ];
+
   let fallbackResult: { status: number; answers: Array<{ data: string; type: number }> } | null = null;
-  for (const url of urls) {
+  for (const entry of entries) {
     try {
-      const res = await fetchWithTimeout(url, { headers: { Accept: 'application/dns-json' } }, 4500);
+      const res = await fetchWithTimeout(entry.url, { headers: { Accept: 'application/dns-json' } }, entry.timeoutMs);
       if (!res.ok) continue;
       const json = (await res.json()) as {
         Status?: number;
@@ -125,7 +140,7 @@ async function queryDoh(name: string, type: string): Promise<{ status: number; a
   return fallbackResult || { status: -1, answers: [] };
 }
 
-async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
+async function fetchGeoAsn(ip: string, env?: WorkerEnv): Promise<GeoAsnInfo> {
   const empty: GeoAsnInfo = {
     ip,
     countryCode: '',
@@ -142,201 +157,148 @@ async function fetchGeoAsn(ip: string): Promise<GeoAsnInfo> {
   };
   if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return empty;
 
-  // 1. Primary (Cloudflare-Workers-safe, no shared egress rate limit): GeoJS
-  try {
-    const res = await fetchWithTimeout(
-      `https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`,
-      { headers: { Accept: 'application/json' } },
-      4500
-    );
-    if (res.ok) {
-      const data = (await res.json()) as {
-        country_code?: string;
-        country?: string;
-        city?: string;
-        region?: string;
-        asn?: number | string;
-        organization?: string;
-        organization_name?: string;
-        latitude?: string | number;
-        longitude?: string | number;
-      };
-      const cc = (data.country_code || '').trim().toUpperCase();
-      if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX') {
-        const asnNum = data.asn ? String(data.asn).replace(/^AS/i, '') : '';
-        const orgClean =
-          data.organization_name ||
-          (data.organization ? data.organization.replace(/^AS\d+\s+/i, '').trim() : '') ||
-          'Desconocida';
-        const lat = data.latitude !== undefined ? Number(data.latitude) : NaN;
-        const lon = data.longitude !== undefined ? Number(data.longitude) : NaN;
-        return {
-          ip,
-          countryCode: cc,
-          countryName: isoCodeToSpanishName(cc, data.country),
-          flag: countryCodeToFlag(cc),
-          city: data.city || data.region || 'N/D',
-          region: data.region || '',
-          isp: orgClean,
-          org: orgClean,
-          asn: asnNum ? `AS${asnNum}` : 'N/D',
-          latitude: Number.isFinite(lat) ? lat : null,
-          longitude: Number.isFinite(lon) ? lon : null,
-          source: 'geojs.io',
-        };
-      }
-    }
-  } catch {
-    // Fallback below
-  }
+  const configuredGeo = env ? await getProvidersByCategory(env, 'geo') : [];
+  const geoPlan =
+    configuredGeo.length > 0
+      ? configuredGeo.map((p) => ({ id: p.id, template: p.endpointTemplate, timeoutMs: p.timeoutMs }))
+      : [
+          { id: 'geo_geojs', template: 'https://get.geojs.io/v1/ip/geo/{ip}.json', timeoutMs: 4500 },
+          { id: 'geo_ripestat_maxmind', template: 'https://stat.ripe.net/data/maxmind-geo-lite/data.json?resource={ip}', timeoutMs: 5000 },
+          { id: 'geo_ipwho', template: 'https://ipwho.is/{ip}', timeoutMs: 4500 },
+          { id: 'geo_ipinfo', template: 'https://ipinfo.io/{ip}/json', timeoutMs: 4500 },
+          { id: 'geo_ripestat_rir', template: 'https://stat.ripe.net/data/rir-geo/data.json?resource={ip}', timeoutMs: 4500 },
+        ];
 
-  // 2. Fallback: Official RIPE NCC MaxMind GeoLite (never rate-limits Cloudflare Workers)
-  try {
-    const res = await fetchWithTimeout(
-      `https://stat.ripe.net/data/maxmind-geo-lite/data.json?resource=${encodeURIComponent(ip)}`,
-      { headers: { Accept: 'application/json' } },
-      5000
-    );
-    if (res.ok) {
-      const json = (await res.json()) as {
-        data?: {
+  for (const prov of geoPlan) {
+    const url = buildProviderUrl(prov.template, { ip });
+    try {
+      const res = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, prov.timeoutMs);
+      if (!res.ok) continue;
+      const raw = (await res.json()) as Record<string, unknown>;
+
+      // Parse RIPEstat MaxMind GeoLite format
+      if (prov.id === 'geo_ripestat_maxmind' || (raw.data && typeof raw.data === 'object' && 'located_resources' in (raw.data as Record<string, unknown>))) {
+        const d = raw.data as {
           located_resources?: Array<{
-            locations?: Array<{
-              country?: string;
-              city?: string;
-              latitude?: number;
-              longitude?: number;
-            }>;
+            location?: string;
+            locations?: Array<{ country?: string; city?: string; latitude?: number; longitude?: number }>;
           }>;
         };
-      };
-      const loc = json.data?.located_resources?.[0]?.locations?.[0];
-      const cc = (loc?.country || '').trim().toUpperCase();
-      if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX') {
-        return {
-          ip,
-          countryCode: cc,
-          countryName: isoCodeToSpanishName(cc),
-          flag: countryCodeToFlag(cc),
-          city: loc?.city || 'N/D',
-          region: '',
-          isp: 'Desconocido',
-          org: 'Desconocida',
-          asn: 'N/D',
-          latitude: typeof loc?.latitude === 'number' ? loc.latitude : null,
-          longitude: typeof loc?.longitude === 'number' ? loc.longitude : null,
-          source: 'ripestat',
-        };
+        const firstRes = d.located_resources?.[0];
+        const loc = firstRes?.locations?.[0];
+        const cc = (loc?.country || firstRes?.location || '').trim().toUpperCase();
+        if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX' && cc !== 'EU') {
+          return {
+            ip,
+            countryCode: cc,
+            countryName: isoCodeToSpanishName(cc),
+            flag: countryCodeToFlag(cc),
+            city: loc?.city || 'N/D',
+            region: '',
+            isp: 'Desconocido',
+            org: 'Desconocida',
+            asn: 'N/D',
+            latitude: typeof loc?.latitude === 'number' ? loc.latitude : null,
+            longitude: typeof loc?.longitude === 'number' ? loc.longitude : null,
+            source: 'ripestat',
+          };
+        }
+        continue;
       }
-    }
-  } catch {
-    // Fallback below
-  }
 
-  // 3. Fallback: ipwho.is
-  try {
-    const res = await fetchWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`, {}, 4500);
-    if (res.ok) {
-      const data = (await res.json()) as {
-        success?: boolean;
-        country_code?: string;
-        country?: string;
-        city?: string;
-        region?: string;
-        latitude?: number;
-        longitude?: number;
-        connection?: { asn?: number; org?: string; isp?: string };
-      };
-      const cc = (data.country_code || '').trim().toUpperCase();
-      if (data.success && /^[A-Z]{2}$/.test(cc)) {
-        return {
-          ip,
-          countryCode: cc,
-          countryName: isoCodeToSpanishName(cc, data.country),
-          flag: countryCodeToFlag(cc),
-          city: data.city || 'N/D',
-          region: data.region || '',
-          isp: data.connection?.isp || data.connection?.org || 'Desconocido',
-          org: data.connection?.org || data.connection?.isp || 'Desconocida',
-          asn: data.connection?.asn ? `AS${data.connection.asn}` : 'N/D',
-          latitude: typeof data.latitude === 'number' ? data.latitude : null,
-          longitude: typeof data.longitude === 'number' ? data.longitude : null,
-          source: 'ipwho.is',
-        };
-      }
-    }
-  } catch {
-    // Fallback below
-  }
+      // Parse GeoJS / ipwho.is / ipinfo.io / generic JSON geo payloads
+      if (raw.success === false) continue;
 
-  // 4. Fallback: ipinfo.io
-  try {
-    const res = await fetchWithTimeout(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, {}, 4500);
-    if (res.ok) {
-      const data = (await res.json()) as {
-        country?: string;
-        city?: string;
-        region?: string;
-        org?: string;
-        loc?: string;
-      };
-      const cc = (data.country || '').trim().toUpperCase();
-      if (/^[A-Z]{2}$/.test(cc)) {
-        const [latStr, lonStr] = (data.loc || '').split(',');
-        const orgParts = (data.org || '').split(' ');
-        const asn = orgParts[0]?.startsWith('AS') ? orgParts[0] : 'N/D';
-        const orgName = asn !== 'N/D' ? orgParts.slice(1).join(' ') : data.org || 'Desconocida';
-        return {
-          ip,
-          countryCode: cc,
-          countryName: isoCodeToSpanishName(cc),
-          flag: countryCodeToFlag(cc),
-          city: data.city || 'N/D',
-          region: data.region || '',
-          isp: orgName || 'Desconocido',
-          org: orgName || 'Desconocida',
-          asn,
-          latitude: latStr ? Number(latStr) : null,
-          longitude: lonStr ? Number(lonStr) : null,
-          source: 'ipinfo.io',
-        };
-      }
-    }
-  } catch {
-    // Fallback below
-  }
+      const ccRaw =
+        (typeof raw.country_code === 'string' && raw.country_code) ||
+        (typeof raw.countryCode === 'string' && raw.countryCode) ||
+        (typeof raw.country === 'string' && raw.country.length === 2 ? raw.country : '');
+      const cc = ccRaw.trim().toUpperCase();
+      if (!/^[A-Z]{2}$/.test(cc) || cc === 'XX') continue;
 
-  // 5. Last-resort authoritative RIR geolocation via RIPEstat
-  try {
-    const res = await fetchWithTimeout(
-      `https://stat.ripe.net/data/rir-geo/data.json?resource=${encodeURIComponent(ip)}`,
-      { headers: { Accept: 'application/json' } },
-      4500
-    );
-    if (res.ok) {
-      const json = (await res.json()) as {
-        data?: { located_resources?: Array<{ location?: string }> };
-      };
-      const cc = (json.data?.located_resources?.[0]?.location || '').trim().toUpperCase();
-      if (/^[A-Z]{2}$/.test(cc) && cc !== 'EU') {
-        return {
-          ...empty,
-          countryCode: cc,
-          countryName: isoCodeToSpanishName(cc),
-          flag: countryCodeToFlag(cc),
-          city: 'N/D',
-          source: 'ripestat',
-        };
+      const conn = (raw.connection && typeof raw.connection === 'object' ? raw.connection : null) as
+        | { asn?: number | string; org?: string; isp?: string }
+        | null;
+
+      let asn = 'N/D';
+      let orgName = 'Desconocida';
+      if (conn?.asn) {
+        asn = `AS${String(conn.asn).replace(/^AS/i, '')}`;
+        orgName = conn.org || conn.isp || 'Desconocida';
+      } else if (raw.asn) {
+        asn = `AS${String(raw.asn).replace(/^AS/i, '')}`;
+        orgName =
+          (typeof raw.organization_name === 'string' && raw.organization_name) ||
+          (typeof raw.organization === 'string' ? raw.organization.replace(/^AS\d+\s+/i, '').trim() : '') ||
+          'Desconocida';
+      } else if (typeof raw.org === 'string' && raw.org.trim()) {
+        const parts = raw.org.trim().split(' ');
+        if (parts[0]?.startsWith('AS')) {
+          asn = parts[0];
+          orgName = parts.slice(1).join(' ') || raw.org;
+        } else {
+          orgName = raw.org;
+        }
       }
+
+      const [locLat, locLon] = typeof raw.loc === 'string' ? raw.loc.split(',') : [];
+      const latVal =
+        typeof raw.latitude === 'number'
+          ? raw.latitude
+          : typeof raw.latitude === 'string'
+            ? Number(raw.latitude)
+            : locLat
+              ? Number(locLat)
+              : NaN;
+      const lonVal =
+        typeof raw.longitude === 'number'
+          ? raw.longitude
+          : typeof raw.longitude === 'string'
+            ? Number(raw.longitude)
+            : locLon
+              ? Number(locLon)
+              : NaN;
+
+      const sourceMap: Record<string, GeoAsnInfo['source']> = {
+        geo_geojs: 'geojs.io',
+        geo_ipwho: 'ipwho.is',
+        geo_ipinfo: 'ipinfo.io',
+      };
+
+      const countryFallback =
+        typeof raw.country === 'string' && raw.country.length > 2
+          ? raw.country
+          : typeof raw.countryName === 'string'
+            ? raw.countryName
+            : undefined;
+
+      return {
+        ip,
+        countryCode: cc,
+        countryName: isoCodeToSpanishName(cc, countryFallback),
+        flag: countryCodeToFlag(cc),
+        city:
+          (typeof raw.city === 'string' && raw.city) ||
+          (typeof raw.cityName === 'string' && raw.cityName) ||
+          (typeof raw.region === 'string' && raw.region) ||
+          'N/D',
+        region: (typeof raw.region === 'string' && raw.region) || '',
+        isp: conn?.isp || orgName || 'Desconocido',
+        org: orgName || 'Desconocida',
+        asn,
+        latitude: Number.isFinite(latVal) ? latVal : null,
+        longitude: Number.isFinite(lonVal) ? lonVal : null,
+        source: sourceMap[prov.id] || 'geojs.io',
+      };
+    } catch {
+      continue;
     }
-  } catch {
-    // Return empty fallback
   }
 
   return empty;
 }
 
-async function fetchShodanInternetDb(ip: string): Promise<ShodanInfo> {
+async function fetchShodanInternetDb(ip: string, env?: WorkerEnv): Promise<ShodanInfo> {
   const fallback: ShodanInfo = {
     ip,
     ports: [],
@@ -348,8 +310,14 @@ async function fetchShodanInternetDb(ip: string): Promise<ShodanInfo> {
   };
   if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return fallback;
 
+  const cfg = env ? await getProviderById(env, 'shodan_internetdb') : null;
+  if (cfg && !cfg.enabled) return fallback;
+  const url = cfg
+    ? buildProviderUrl(cfg.endpointTemplate, { ip })
+    : `https://internetdb.shodan.io/${encodeURIComponent(ip)}`;
+
   try {
-    const res = await fetchWithTimeout(`https://internetdb.shodan.io/${encodeURIComponent(ip)}`, {}, 6000);
+    const res = await fetchWithTimeout(url, {}, cfg?.timeoutMs || 6000);
     if (!res.ok) return fallback;
     const data = (await res.json()) as {
       ports?: number[];
@@ -382,16 +350,16 @@ async function fetchShodanInternetDb(ip: string): Promise<ShodanInfo> {
   }
 }
 
-async function fetchDnsAndEmail(domain: string): Promise<DnsInfo> {
+async function fetchDnsAndEmail(domain: string, env?: WorkerEnv): Promise<DnsInfo> {
   const [aRes, aaaaRes, mxRes, txtRes, nsRes, cnameRes, caaRes, dmarcRes] = await Promise.all([
-    queryDoh(domain, 'A'),
-    queryDoh(domain, 'AAAA'),
-    queryDoh(domain, 'MX'),
-    queryDoh(domain, 'TXT'),
-    queryDoh(domain, 'NS'),
-    queryDoh(domain, 'CNAME'),
-    queryDoh(domain, 'CAA'),
-    queryDoh(`_dmarc.${domain}`, 'TXT'),
+    queryDoh(domain, 'A', env),
+    queryDoh(domain, 'AAAA', env),
+    queryDoh(domain, 'MX', env),
+    queryDoh(domain, 'TXT', env),
+    queryDoh(domain, 'NS', env),
+    queryDoh(domain, 'CNAME', env),
+    queryDoh(domain, 'CAA', env),
+    queryDoh(`_dmarc.${domain}`, 'TXT', env),
   ]);
 
   const a = aRes.answers.map((x) => x.data).filter(isValidIpv4);
@@ -452,7 +420,7 @@ async function fetchDnsAndEmail(domain: string): Promise<DnsInfo> {
   const selectors = ['default', 'google', 'selector1', 'selector2', 'k1', 's1', 'dkim', 'mail'];
   const dkimChecks = await Promise.all(
     selectors.map(async (sel) => {
-      const r = await queryDoh(`${sel}._domainkey.${domain}`, 'TXT');
+      const r = await queryDoh(`${sel}._domainkey.${domain}`, 'TXT', env);
       const hasKey = r.answers.some(
         (ans) => ans.data.toLowerCase().includes('v=dkim1') || ans.data.toLowerCase().includes('p=')
       );
@@ -578,7 +546,7 @@ async function fetchIpReverseHostnames(
 
   // 2. Parallel passive reverse lookups: PTR (DoH), HackerTarget Reverse IP, OTX Passive DNS, crt.sh IP SANs
   const [ptrRes, reverseIpHosts, otxHosts, crtIpHosts] = await Promise.all([
-    queryDoh(reversedArpa, 'PTR').catch(() => ({ status: -1, answers: [] })),
+    queryDoh(reversedArpa, 'PTR', env).catch(() => ({ status: -1, answers: [] })),
     (async (): Promise<string[]> => {
       try {
         const res = await fetchWithTimeout(
@@ -660,7 +628,7 @@ async function fetchIpReverseHostnames(
   return hostMap;
 }
 
-async function fetchDomainCrtAndHackerTarget(domain: string): Promise<{
+async function fetchDomainCrtAndHackerTarget(domain: string, env?: WorkerEnv): Promise<{
   hosts: Array<[string, 'crt.sh' | 'HackerTarget']>;
   ctCertCount: number;
   latestIssuer: string | null;
@@ -673,15 +641,19 @@ async function fetchDomainCrtAndHackerTarget(domain: string): Promise<{
   let notBefore: string | null = null;
   let notAfter: string | null = null;
 
+  const [crtCfg, htCfg] = env
+    ? await Promise.all([getProviderById(env, 'ct_crtsh'), getProviderById(env, 'sub_hackertarget')])
+    : [null, null];
+
   // Run crt.sh and HackerTarget hostsearch in parallel for maximum subdomain coverage
   const [crtResult, htResult] = await Promise.all([
     (async () => {
+      if (crtCfg && !crtCfg.enabled) return null;
       try {
-        const res = await fetchWithTimeout(
-          `https://crt.sh/?q=${encodeURIComponent(`%.${domain}`)}&output=json`,
-          {},
-          8000
-        );
+        const crtUrl = crtCfg?.endpointTemplate
+          ? buildProviderUrl(crtCfg.endpointTemplate, { domain })
+          : `https://crt.sh/?q=${encodeURIComponent(`%.${domain}`)}&output=json`;
+        const res = await fetchWithTimeout(crtUrl, {}, crtCfg?.timeoutMs || 8000);
         if (!res.ok) return null;
         const entries = (await res.json()) as Array<{
           name_value?: string;
@@ -695,12 +667,12 @@ async function fetchDomainCrtAndHackerTarget(domain: string): Promise<{
       }
     })(),
     (async () => {
+      if (htCfg && !htCfg.enabled) return [] as string[];
       try {
-        const res = await fetchWithTimeout(
-          `https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(domain)}`,
-          {},
-          6500
-        );
+        const htUrl = htCfg?.endpointTemplate
+          ? buildProviderUrl(htCfg.endpointTemplate, { domain })
+          : `https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(domain)}`;
+        const res = await fetchWithTimeout(htUrl, {}, htCfg?.timeoutMs || 6500);
         if (!res.ok) return [] as string[];
         const txt = await res.text();
         const lower = txt.toLowerCase();
@@ -756,7 +728,8 @@ async function fetchDomainCrtAndHackerTarget(domain: string): Promise<{
 
 async function probeSubdomainsList(
   entries: Array<[string, SubdomainEntry['source']]>,
-  defaultIpForDirectSources?: string
+  defaultIpForDirectSources?: string,
+  env?: WorkerEnv
 ): Promise<SubdomainEntry[]> {
   const directIpSources = new Set<SubdomainEntry['source']>([
     'Shodan InternetDB',
@@ -766,7 +739,7 @@ async function probeSubdomainsList(
   const toProbe = entries.slice(0, 24);
   const probed = await Promise.all(
     toProbe.map(async ([hostname, source]): Promise<SubdomainEntry> => {
-      const [cnameRes, aRes] = await Promise.all([queryDoh(hostname, 'CNAME'), queryDoh(hostname, 'A')]);
+      const [cnameRes, aRes] = await Promise.all([queryDoh(hostname, 'CNAME', env), queryDoh(hostname, 'A', env)]);
       const cname = cnameRes.answers[0]?.data?.toLowerCase() || null;
       const resolvedIp =
         aRes.answers.map((x) => x.data).find(isValidIpv4) ||
@@ -836,13 +809,14 @@ function buildSslInfo(
 async function fetchSubdomainsAndSslForDomain(
   domain: string,
   ipReverseMap?: Map<string, SubdomainEntry['source']>,
-  primaryIp?: string
+  primaryIp?: string,
+  env?: WorkerEnv
 ): Promise<{
   subdomains: SubdomainEntry[];
   ssl: SslTlsInfo;
 }> {
   const [domEnum, httpsReachable] = await Promise.all([
-    fetchDomainCrtAndHackerTarget(domain),
+    fetchDomainCrtAndHackerTarget(domain, env),
     (async () => {
       try {
         const head = await fetchWithTimeout(`https://${domain}`, { method: 'HEAD', redirect: 'manual' }, 4500);
@@ -867,7 +841,7 @@ async function fetchSubdomainsAndSslForDomain(
     }
   }
 
-  const subdomains = await probeSubdomainsList(Array.from(merged.entries()), primaryIp);
+  const subdomains = await probeSubdomainsList(Array.from(merged.entries()), primaryIp, env);
   return {
     subdomains,
     ssl: buildSslInfo(
@@ -908,7 +882,7 @@ async function fetchSubdomainsAndSslForIp(
 
   // Expand all subdomains for discovered apex domains in parallel + check HTTPS reachability
   const [domainExpansions, httpsCheck] = await Promise.all([
-    Promise.all(apexDomains.map((apex) => fetchDomainCrtAndHackerTarget(apex))),
+    Promise.all(apexDomains.map((apex) => fetchDomainCrtAndHackerTarget(apex, env))),
     (async () => {
       const targetForHttps = apexDomains[0] || ip;
       try {
@@ -936,14 +910,14 @@ async function fetchSubdomainsAndSslForIp(
     }
   }
 
-  const subdomains = await probeSubdomainsList(Array.from(merged.entries()), ip);
+  const subdomains = await probeSubdomainsList(Array.from(merged.entries()), ip, env);
   return {
     subdomains,
     ssl: buildSslInfo(ctCertCount, latestIssuer, notBefore, notAfter, httpsReachable),
   };
 }
 
-async function checkDnsbl(ip: string): Promise<DnsblHit[]> {
+async function checkDnsbl(ip: string, env?: WorkerEnv): Promise<DnsblHit[]> {
   const providers = [
     { provider: 'Spamhaus ZEN', zone: 'zen.spamhaus.org' },
     { provider: 'SpamCop', zone: 'bl.spamcop.net' },
@@ -956,7 +930,7 @@ async function checkDnsbl(ip: string): Promise<DnsblHit[]> {
   const reversed = ip.split('.').reverse().join('.');
   return Promise.all(
     providers.map(async (p) => {
-      const res = await queryDoh(`${reversed}.${p.zone}`, 'A');
+      const res = await queryDoh(`${reversed}.${p.zone}`, 'A', env);
       const answer = res.answers[0]?.data || null;
       // Spamhaus returns 127.255.255.x for query rate-limits/open resolver errors — ignore those false positives
       const isValidListing =
@@ -1050,7 +1024,12 @@ async function fetchDataBreaches(domain: string | null, env: WorkerEnv): Promise
   return { source: 'XposedOrNot', breachCount: 0, breaches: [] };
 }
 
-async function fetchBgpMetadata(ip: string, isTorExit: boolean, threatFeedMatches: number): Promise<BgpNetflowInfo> {
+async function fetchBgpMetadata(
+  ip: string,
+  isTorExit: boolean,
+  threatFeedMatches: number,
+  env?: WorkerEnv
+): Promise<BgpNetflowInfo> {
   const empty: BgpNetflowInfo = {
     prefix: null,
     asns: [],
@@ -1068,11 +1047,12 @@ async function fetchBgpMetadata(ip: string, isTorExit: boolean, threatFeedMatche
   if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return empty;
 
   try {
-    const netRes = await fetchWithTimeout(
-      `https://stat.ripe.net/data/network-info/data.json?resource=${encodeURIComponent(ip)}`,
-      {},
-      6000
-    );
+    const bgpCfg = env ? await getProviderById(env, 'bgp_ripestat') : null;
+    if (bgpCfg && !bgpCfg.enabled) return empty;
+    const netUrl = bgpCfg?.endpointTemplate
+      ? buildProviderUrl(bgpCfg.endpointTemplate, { ip })
+      : `https://stat.ripe.net/data/network-info/data.json?resource=${encodeURIComponent(ip)}`;
+    const netRes = await fetchWithTimeout(netUrl, {}, bgpCfg?.timeoutMs || 6000);
     if (!netRes.ok) return empty;
     const netJson = (await netRes.json()) as {
       data?: { prefix?: string; asns?: string[] };
@@ -1469,14 +1449,14 @@ export async function runFullReconScan(
   let primaryIp = assetType === 'ip' ? target : '';
 
   if (assetType === 'domain') {
-    dns = await fetchDnsAndEmail(target);
+    dns = await fetchDnsAndEmail(target, env);
     let publicIp = dns.a.find((ip) => isValidIpv4(ip) && !isPrivateOrReservedIpv4(ip));
     if (dns.a.length > 0 && !publicIp) {
       throw new Error(`El dominio ${target} resuelve únicamente a direcciones IP privadas/reservadas (bloqueado por SSRF).`);
     }
     // Fallback to www.<domain> A record when apex domain has no direct A record
     if (!publicIp && !target.startsWith('www.')) {
-      const wwwRes = await queryDoh(`www.${target}`, 'A');
+      const wwwRes = await queryDoh(`www.${target}`, 'A', env);
       const wwwIp = wwwRes.answers
         .map((x) => x.data)
         .find((ip) => isValidIpv4(ip) && !isPrivateOrReservedIpv4(ip));
@@ -1491,7 +1471,7 @@ export async function runFullReconScan(
   // Load threat feed cache & run parallel OSINT queries (including HTTP Security & RDAP/DNSSEC)
   const [feedIndex, geo, shodan, dnsbl, breaches, externalApis, httpSecurity, rdap] = await Promise.all([
     getThreatFeedIndex(env, true),
-    primaryIp ? fetchGeoAsn(primaryIp) : Promise.resolve<GeoAsnInfo>({
+    primaryIp ? fetchGeoAsn(primaryIp, env) : Promise.resolve<GeoAsnInfo>({
       ip: '',
       countryCode: '',
       countryName: 'Desconocido',
@@ -1505,7 +1485,7 @@ export async function runFullReconScan(
       longitude: null,
       source: 'fallback',
     }),
-    primaryIp ? fetchShodanInternetDb(primaryIp) : Promise.resolve<ShodanInfo>({
+    primaryIp ? fetchShodanInternetDb(primaryIp, env) : Promise.resolve<ShodanInfo>({
       ip: '',
       ports: [],
       hostnames: [],
@@ -1514,11 +1494,11 @@ export async function runFullReconScan(
       vulns: [],
       available: false,
     }),
-    primaryIp ? checkDnsbl(primaryIp) : Promise.resolve<DnsblHit[]>([]),
+    primaryIp ? checkDnsbl(primaryIp, env) : Promise.resolve<DnsblHit[]>([]),
     fetchDataBreaches(assetType === 'domain' ? target : null, env),
     queryExternalThreatApis(primaryIp, assetType === 'domain' ? target : null, env),
     fetchHttpSecurityAudit(target, assetType),
-    assetType === 'domain' ? fetchRdapAndDnssec(target) : Promise.resolve<RdapDomainInfo | null>(null),
+    assetType === 'domain' ? fetchRdapAndDnssec(target, env) : Promise.resolve<RdapDomainInfo | null>(null),
   ]);
 
   // Enumerate ALL subdomains & hostnames AND enrich CVEs with CISA KEV + FIRST EPSS in parallel
@@ -1528,7 +1508,7 @@ export async function runFullReconScan(
         const ipReverseMap = primaryIp
           ? await fetchIpReverseHostnames(primaryIp, shodan.hostnames, env)
           : new Map<string, SubdomainEntry['source']>();
-        return fetchSubdomainsAndSslForDomain(target, ipReverseMap, primaryIp || undefined);
+        return fetchSubdomainsAndSslForDomain(target, ipReverseMap, primaryIp || undefined, env);
       }
       return fetchSubdomainsAndSslForIp(primaryIp, shodan.hostnames, env);
     })(),
@@ -1637,7 +1617,7 @@ export async function runFullReconScan(
     });
   }
 
-  const bgp = await fetchBgpMetadata(primaryIp, isTorExit, ipFlaggedSources.size);
+  const bgp = await fetchBgpMetadata(primaryIp, isTorExit, ipFlaggedSources.size, env);
 
   // Backfill ASN & Organization from authoritative RIPEstat BGP when geo provider lacked ASN metadata
   if (geo.asn === 'N/D' && bgp.asns.length > 0) {
@@ -2070,7 +2050,7 @@ export async function analyzeNetFlowData(
 
   // Enrich up to 6 matched malicious IPs with geo/flag for visibility
   const geoPromises = correlatedIocs.slice(0, 6).map(async (ioc) => {
-    const g = await fetchGeoAsn(ioc.indicator);
+    const g = await fetchGeoAsn(ioc.indicator, env);
     ioc.countryCode = g.countryCode;
     ioc.countryName = g.countryName;
     ioc.flag = g.flag;

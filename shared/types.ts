@@ -469,3 +469,36 @@ export interface RemediationTask {
   createdAt: string;
   updatedAt: string;
 }
+
+export type OsintProviderCategory = 'geo' | 'doh' | 'vuln' | 'recon';
+
+export interface OsintProviderConfig {
+  id: string;
+  category: OsintProviderCategory;
+  name: string;
+  description: string;
+  endpointTemplate: string;
+  defaultEndpoint: string;
+  placeholders: string[];
+  enabled: boolean;
+  priority: number;
+  timeoutMs: number;
+  updatedAt: string | null;
+}
+
+export interface SecretServiceStatus {
+  envKey: string;
+  name: string;
+  category: string;
+  configured: boolean;
+}
+
+export interface OsintProviderTestResult {
+  id: string;
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  testedUrl: string;
+  message: string;
+}
+
