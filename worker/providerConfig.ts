@@ -173,6 +173,17 @@ export const DEFAULT_OSINT_PROVIDERS: DefaultProviderDef[] = [
     timeoutMs: 8000,
     testSample: {},
   },
+  {
+    id: 'darkweb_proxynova_comb',
+    category: 'vuln',
+    name: 'ProxyNova COMB (Correos Expuestos sin Credenciales)',
+    description: 'Identifica correos y usuarios corporativos presentes en filtraciones históricas (las contraseñas se descartan en el servidor).',
+    defaultEndpoint: 'https://api.proxynova.com/comb?query=@{domain}&start=0&limit=60',
+    placeholders: ['{domain}'],
+    priority: 7,
+    timeoutMs: 6500,
+    testSample: { domain: 'example.com' },
+  },
 
   // Subdominios, Certificados, RDAP, Web Observatory y BGP/RPKI
   {

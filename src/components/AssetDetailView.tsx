@@ -434,6 +434,15 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
                           <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
                             {p.darkWebIntel.thirdPartyDomains}
                           </span>
+                          {(p.darkWebIntel.exposedAccountsTotal || p.darkWebIntel.exposedAccounts?.length || 0) > 0 && (
+                            <>
+                              {' · '}
+                              Correos:{' '}
+                              <span className="font-mono font-semibold text-rose-600 dark:text-rose-400 tabular-nums">
+                                {p.darkWebIntel.exposedAccountsTotal || p.darkWebIntel.exposedAccounts?.length || 0}
+                              </span>
+                            </>
+                          )}
                         </p>
                         {p.darkWebIntel.topStealers.length > 0 && (
                           <p className="truncate">
@@ -465,7 +474,7 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
                           }}
                           className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer pt-1"
                         >
-                          Ver desglose (URLs, terceros y stealers)
+                          Ver correos, URLs, terceros y verificador
                           <ArrowRight className="h-3.5 w-3.5" />
                         </button>
                       )}
@@ -1190,6 +1199,7 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
           />
 
           <DarkWebDetailSection
+            targetDomain={asset.target}
             darkWebIntel={p.darkWebIntel}
             assetType={asset.assetType}
             onRescan={handleRescanClick}

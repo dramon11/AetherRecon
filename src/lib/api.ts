@@ -3,6 +3,7 @@ import type {
   AuditLogEntry,
   AuthUser,
   CveDetailResponse,
+  DarkWebIdentityCheckResult,
   DataClassification,
   NetFlowAnalysisResponse,
   OsintProviderConfig,
@@ -127,6 +128,13 @@ export const api = {
   // CVE interactive lookup
   lookupCve: (cveId: string) =>
     apiFetch<{ cve: CveDetailResponse }>(`/api/cve/${encodeURIComponent(cveId)}`),
+
+  // Dark Web identity verification (email or username — strictly no credentials)
+  checkDarkWebIdentity: (query: string) =>
+    apiFetch<{ result: DarkWebIdentityCheckResult }>('/api/darkweb/check-identity', {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    }),
 
   // Admin
   adminListUsers: () => apiFetch<{ users: AuthUser[] }>('/api/admin/users'),

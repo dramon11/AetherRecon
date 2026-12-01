@@ -316,7 +316,46 @@ export interface DarkWebInfostealerInfo {
   employeePasswords?: DarkWebPasswordStats | null;
   userPasswords?: DarkWebPasswordStats | null;
   antiviruses?: DarkWebAntivirusStats | null;
+  exposedAccountsTotal?: number;
+  exposedAccounts?: Array<{
+    email: string;
+    username: string;
+    source: 'ProxyNova COMB';
+  }>;
   summary: string;
+}
+
+export interface DarkWebIdentityCheckResult {
+  query: string;
+  queryType: 'email' | 'username';
+  checkedAt: string;
+  hudsonRock: {
+    checked: boolean;
+    compromised: boolean;
+    message: string;
+    totalCorporateServices: number;
+    totalUserServices: number;
+    stealers: Array<{
+      dateCompromised: string | null;
+      stealerFamily: string | null;
+      computerName: string | null;
+      operatingSystem: string | null;
+      ip: string | null;
+      antiviruses: string[];
+      topLogins: string[];
+    }>;
+  };
+  xposedOrNot: {
+    checked: boolean;
+    breachCount: number;
+    breaches: string[];
+  };
+  leakCheck: {
+    checked: boolean;
+    foundCount: number;
+    exposedFields: string[];
+    sources: Array<{ name: string; date: string | null }>;
+  };
 }
 
 export interface WebObservatoryInfo {

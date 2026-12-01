@@ -24,6 +24,7 @@ import { analyzeNetFlowData, countActiveOpenPorts, lookupCveDetails, runFullReco
 import { getThreatsOverview, syncAllThreatFeeds } from './threatFeeds.ts';
 import { handleEnterpriseRoutes, recordAssetSnapshot } from './tprmRoutes.ts';
 import { handleAdminProviderRoutes } from './providerConfig.ts';
+import { checkDarkWebIdentity } from './enterpriseOsint.ts';
 
 const SESSION_COOKIE_NAME = 'aetherrecon_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -983,6 +984,16 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       const cveId = decodeURIComponent(cveMatch[1]);
       const details = await lookupCveDetails(cveId);
       return jsonResponse({ cve: details });
+    }
+
+    if (path === '/api/darkweb/check-identity' && method === 'POST') {
+      const body = await parseJsonBody<{ query?: string }>(request);
+      const query = typeof body?.query === 'string' ? body.query.trim() : '';
+      if (!query) {
+        return jsonResponse({ error: 'Proporciona un correo electrónico o nombre de usuario para verificar.' }, 400);
+      }
+      const result = await checkDarkWebIdentity(query);
+      return jsonResponse({ result });
     }
 
     // ====================================================

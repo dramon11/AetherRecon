@@ -1268,6 +1268,14 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
         p?.darkWebIntel?.available
           ? cleanPdfText(
               `Empleados: ${p.darkWebIntel.employeesCompromised}  |  Usuarios: ${p.darkWebIntel.usersCompromised}  |  Terceros: ${p.darkWebIntel.thirdPartyDomains}  |  URLs/Servicios: ${p.darkWebIntel.totalUrls || p.darkWebIntel.totalCorporateServices}${
+                p.darkWebIntel.exposedAccounts?.length
+                  ? `  |  Correos (sin credencial): ${p.darkWebIntel.exposedAccounts.slice(0, 6).map((a) => a.email).join(', ')}${
+                      (p.darkWebIntel.exposedAccountsTotal || p.darkWebIntel.exposedAccounts.length) > 6
+                        ? ` (+${(p.darkWebIntel.exposedAccountsTotal || p.darkWebIntel.exposedAccounts.length) - 6} más)`
+                        : ''
+                    }`
+                  : ''
+              }${
                 p.darkWebIntel.topStealers.length ? `  |  Stealers: ${p.darkWebIntel.topStealers.slice(0, 4).join(', ')}` : ''
               }${
                 p.darkWebIntel.thirdPartyList?.length
@@ -1751,6 +1759,19 @@ export async function exportAssetExcel(asset: ReconAssetRecord): Promise<void> {
           p?.darkWebIntel?.available
             ? `Empleados: ${p.darkWebIntel.employeesCompromised} | Usuarios: ${p.darkWebIntel.usersCompromised} | Terceros: ${p.darkWebIntel.thirdPartyDomains} | URLs/Servicios: ${p.darkWebIntel.totalUrls || p.darkWebIntel.totalCorporateServices}`
             : p?.darkWebIntel?.summary || 'Sin datos'
+        ),
+      },
+    ],
+    [
+      { value: 'Dark Web - Correos Expuestos (Sin Credenciales)' },
+      {
+        value: safeCell(
+          p?.darkWebIntel?.exposedAccounts?.length
+            ? `${p.darkWebIntel.exposedAccountsTotal || p.darkWebIntel.exposedAccounts.length} total: ${p.darkWebIntel.exposedAccounts
+                .slice(0, 15)
+                .map((a) => a.email)
+                .join(', ')}`
+            : 'Sin correos públicos identificados en COMB'
         ),
       },
     ],

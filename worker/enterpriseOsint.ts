@@ -3,6 +3,7 @@ import type {
   AssetType,
   ComplianceControlMapping,
   CveRiskEnrichment,
+  DarkWebIdentityCheckResult,
   DarkWebInfostealerInfo,
   DataClassification,
   HttpHeaderCheck,
@@ -945,179 +946,429 @@ export async function fetchDarkWebInfostealers(
     employeePasswords: null,
     userPasswords: null,
     antiviruses: null,
+    exposedAccountsTotal: 0,
+    exposedAccounts: [],
     summary: domain
       ? 'Sin datos de infostealers disponibles en esta consulta.'
       : 'La inteligencia de infostealers por dominio solo aplica a activos tipo dominio.',
   };
   if (!domain) return empty;
 
-  const cfg = env ? await getProviderById(env, 'darkweb_hudsonrock') : null;
-  if (cfg && !cfg.enabled) return empty;
+  const [cfg, combCfg] = env
+    ? await Promise.all([
+        getProviderById(env, 'darkweb_hudsonrock'),
+        getProviderById(env, 'darkweb_proxynova_comb'),
+      ])
+    : [null, null];
 
-  const url = cfg?.endpointTemplate
-    ? buildProviderUrl(cfg.endpointTemplate, { domain })
-    : `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?domain=${encodeURIComponent(domain)}`;
+  const normalizedDomain = domain.trim().toLowerCase();
 
-  try {
-    const res = await fetchTimed(url, { headers: { Accept: 'application/json' } }, cfg?.timeoutMs || 6500);
-    if (!res.ok) return empty;
-    const data = (await res.json()) as {
-      total?: number;
-      employees?: number;
-      users?: number;
-      third_parties?: number;
-      totalUrls?: number;
-      totalCorporateServices?: number;
-      last_employee_compromised?: string | null;
-      last_user_compromised?: string | null;
-      stealerFamilies?: Record<string, number>;
-      stealers?: Array<{ stealer_family?: string; date_compromised?: string }>;
-      data?: {
-        employees_urls?: Array<{ occurrence?: number; type?: string; url?: string }>;
-        clients_urls?: Array<{ occurrence?: number; type?: string; url?: string }>;
-      };
-      thirdPartyDomains?: Array<{ occurrence?: number; domain?: string }>;
-      applications?: Array<{ keyword?: string } | string>;
-      employeePasswords?: RawPasswordStats;
-      userPasswords?: RawPasswordStats;
-      antiviruses?: {
-        total?: number;
-        found?: number;
-        not_found?: number;
-        free?: number;
-        list?: Array<{ count?: number; name?: string }>;
-      };
-      message?: string;
-    };
-
-    const employeesCompromised = Number(data.employees ?? 0) || 0;
-    const usersCompromised = Number(data.users ?? 0) || 0;
-    const thirdPartyDomains = Number(data.third_parties ?? 0) || 0;
-
-    const employeeUrls = (Array.isArray(data.data?.employees_urls) ? data.data!.employees_urls! : [])
-      .filter((u) => typeof u?.url === 'string' && u.url.trim().length > 0)
-      .map((u) => ({
-        url: String(u.url).trim().slice(0, 260),
-        occurrence: Number(u.occurrence ?? 1) || 1,
-        type: String(u.type || 'Employee'),
-      }))
-      .sort((a, b) => b.occurrence - a.occurrence)
-      .slice(0, 30);
-
-    const userUrls = (Array.isArray(data.data?.clients_urls) ? data.data!.clients_urls! : [])
-      .filter((u) => typeof u?.url === 'string' && u.url.trim().length > 0)
-      .map((u) => ({
-        url: String(u.url).trim().slice(0, 260),
-        occurrence: Number(u.occurrence ?? 1) || 1,
-        type: String(u.type || 'User'),
-      }))
-      .sort((a, b) => b.occurrence - a.occurrence)
-      .slice(0, 30);
-
-    const thirdPartyList = (Array.isArray(data.thirdPartyDomains) ? data.thirdPartyDomains : [])
-      .filter((t) => typeof t?.domain === 'string' && t.domain.trim().length > 0)
-      .map((t) => ({
-        domain: String(t.domain).trim().slice(0, 140),
-        occurrence: Number(t.occurrence ?? 1) || 1,
-      }))
-      .sort((a, b) => b.occurrence - a.occurrence)
-      .slice(0, 30);
-
-    const applications = (Array.isArray(data.applications) ? data.applications : [])
-      .map((a) => (typeof a === 'string' ? a : a?.keyword || ''))
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 16);
-
-    const stealerFamilies: Array<{ name: string; count: number }> = [];
-    if (data.stealerFamilies && typeof data.stealerFamilies === 'object') {
-      for (const [name, rawCount] of Object.entries(data.stealerFamilies)) {
-        const keyLower = name.toLowerCase();
-        const count = Number(rawCount ?? 0) || 0;
-        if (keyLower === 'total' || count <= 0) continue;
-        stealerFamilies.push({ name: name.trim(), count });
+  // Fetch Hudson Rock Cavalier & ProxyNova COMB (strictly redacting passwords server-side) in parallel
+  const [hudsonRes, combRes] = await Promise.all([
+    (async () => {
+      if (cfg && !cfg.enabled) return null;
+      const url = cfg?.endpointTemplate
+        ? buildProviderUrl(cfg.endpointTemplate, { domain: normalizedDomain })
+        : `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?domain=${encodeURIComponent(normalizedDomain)}`;
+      try {
+        const res = await fetchTimed(url, { headers: { Accept: 'application/json' } }, cfg?.timeoutMs || 6500);
+        if (!res.ok) return null;
+        return (await res.json()) as {
+          total?: number;
+          employees?: number;
+          users?: number;
+          third_parties?: number;
+          totalUrls?: number;
+          totalCorporateServices?: number;
+          last_employee_compromised?: string | null;
+          last_user_compromised?: string | null;
+          stealerFamilies?: Record<string, number>;
+          stealers?: Array<{ stealer_family?: string; date_compromised?: string }>;
+          data?: {
+            employees_urls?: Array<{ occurrence?: number; type?: string; url?: string }>;
+            clients_urls?: Array<{ occurrence?: number; type?: string; url?: string }>;
+          };
+          thirdPartyDomains?: Array<{ occurrence?: number; domain?: string }>;
+          applications?: Array<{ keyword?: string } | string>;
+          employeePasswords?: RawPasswordStats;
+          userPasswords?: RawPasswordStats;
+          antiviruses?: {
+            total?: number;
+            found?: number;
+            not_found?: number;
+            free?: number;
+            list?: Array<{ count?: number; name?: string }>;
+          };
+          message?: string;
+        };
+      } catch {
+        return null;
       }
-      stealerFamilies.sort((a, b) => b.count - a.count);
-    } else if (Array.isArray(data.stealers)) {
-      const counts = new Map<string, number>();
-      for (const s of data.stealers) {
-        if (s?.stealer_family && s.stealer_family !== 'Unknown') {
-          counts.set(s.stealer_family, (counts.get(s.stealer_family) || 0) + 1);
+    })(),
+
+    (async () => {
+      if (combCfg && !combCfg.enabled) return { total: 0, accounts: [] as Array<{ email: string; username: string; source: 'ProxyNova COMB' }> };
+      const combUrl = combCfg?.endpointTemplate
+        ? buildProviderUrl(combCfg.endpointTemplate, { domain: normalizedDomain })
+        : `https://api.proxynova.com/comb?query=${encodeURIComponent(`@${normalizedDomain}`)}&start=0&limit=60`;
+      try {
+        const res = await fetchTimed(combUrl, { headers: { Accept: 'application/json' } }, combCfg?.timeoutMs || 6500);
+        if (!res.ok) return { total: 0, accounts: [] as Array<{ email: string; username: string; source: 'ProxyNova COMB' }> };
+        const json = (await res.json()) as { count?: number; lines?: unknown[] };
+        const lines = Array.isArray(json.lines) ? json.lines : [];
+        const seen = new Set<string>();
+        const accounts: Array<{ email: string; username: string; source: 'ProxyNova COMB' }> = [];
+        const emailRegex = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+
+        for (const rawLine of lines) {
+          if (typeof rawLine !== 'string') continue;
+          // STRICT SECURITY: Immediately strip and discard any password/credential after ':' or ';'
+          const colonIdx = rawLine.indexOf(':');
+          const semiIdx = rawLine.indexOf(';');
+          let cutIdx = -1;
+          if (colonIdx >= 0 && semiIdx >= 0) cutIdx = Math.min(colonIdx, semiIdx);
+          else cutIdx = Math.max(colonIdx, semiIdx);
+
+          const candidate = (cutIdx >= 0 ? rawLine.slice(0, cutIdx) : rawLine).trim().toLowerCase();
+          if (!emailRegex.test(candidate)) continue;
+          const atIdx = candidate.indexOf('@');
+          const hostPart = candidate.slice(atIdx + 1);
+          if (hostPart !== normalizedDomain && !hostPart.endsWith(`.${normalizedDomain}`)) continue;
+          if (seen.has(candidate)) continue;
+          seen.add(candidate);
+          accounts.push({
+            email: candidate,
+            username: candidate.slice(0, atIdx),
+            source: 'ProxyNova COMB',
+          });
+          if (accounts.length >= 60) break;
         }
+
+        const total = Math.max(accounts.length, Number(json.count ?? 0) || 0);
+        return { total, accounts };
+      } catch {
+        return { total: 0, accounts: [] as Array<{ email: string; username: string; source: 'ProxyNova COMB' }> };
       }
-      for (const [name, count] of counts.entries()) {
-        stealerFamilies.push({ name, count });
-      }
-      stealerFamilies.sort((a, b) => b.count - a.count);
-    }
+    })(),
+  ]);
 
-    const topStealers = stealerFamilies
-      .filter((f) => f.name.toUpperCase() !== 'UNKNOWN')
-      .slice(0, 6)
-      .map((f) => f.name);
-
-    const totalUrls = Number(data.totalUrls ?? 0) || employeeUrls.length + userUrls.length;
-    const totalCorporateServices =
-      Number(data.totalCorporateServices ?? 0) || employeeUrls.length || totalUrls;
-
-    const stealersCount =
-      Number(data.total ?? 0) ||
-      employeesCompromised + usersCompromised + thirdPartyDomains;
-
-    const lastEmployeeCompromised = data.last_employee_compromised || null;
-    const lastUserCompromised = data.last_user_compromised || null;
-    const lastStealerDate =
-      lastEmployeeCompromised ||
-      lastUserCompromised ||
-      (Array.isArray(data.stealers) ? data.stealers[0]?.date_compromised : null) ||
-      null;
-
-    const antiviruses =
-      data.antiviruses && Number(data.antiviruses.total ?? 0) > 0
-        ? {
-            total: Number(data.antiviruses.total ?? 0) || 0,
-            foundPct: Number(data.antiviruses.found ?? 0) || 0,
-            notFoundPct: Number(data.antiviruses.not_found ?? 0) || 0,
-            freePct: Number(data.antiviruses.free ?? 0) || 0,
-            topList: (Array.isArray(data.antiviruses.list) ? data.antiviruses.list : [])
-              .filter((a) => typeof a?.name === 'string' && Number(a?.count ?? 0) > 0)
-              .map((a) => ({ name: String(a.name).trim(), count: Number(a.count ?? 0) }))
-              .sort((a, b) => b.count - a.count)
-              .slice(0, 8),
-          }
-        : null;
-
-    const summary =
-      employeesCompromised > 0 || usersCompromised > 0 || thirdPartyDomains > 0
-        ? `Hudson Rock reporta ${employeesCompromised} empleado(s), ${usersCompromised} usuario(s) y ${thirdPartyDomains} tercero(s) asociados a infecciones por infostealers en dark web.`
-        : 'Sin infecciones de infostealers ni credenciales corporativas comprometidas reportadas en Hudson Rock.';
-
-    return {
-      available: true,
-      source: 'Hudson Rock Cavalier',
-      stealersCount,
-      employeesCompromised,
-      usersCompromised,
-      thirdPartyDomains,
-      totalCorporateServices,
-      totalUrls,
-      lastStealerDate,
-      lastEmployeeCompromised,
-      lastUserCompromised,
-      topStealers,
-      stealerFamilies: stealerFamilies.slice(0, 12),
-      employeeUrls,
-      userUrls,
-      thirdPartyList,
-      applications,
-      employeePasswords: parsePasswordStats(data.employeePasswords),
-      userPasswords: parsePasswordStats(data.userPasswords),
-      antiviruses,
-      summary,
-    };
-  } catch {
+  if (!hudsonRes && combRes.accounts.length === 0) {
     return empty;
   }
+
+  const data = hudsonRes || {};
+  const employeesCompromised = Number(data.employees ?? 0) || 0;
+  const usersCompromised = Number(data.users ?? 0) || 0;
+  const thirdPartyDomains = Number(data.third_parties ?? 0) || 0;
+
+  const employeeUrls = (Array.isArray(data.data?.employees_urls) ? data.data!.employees_urls! : [])
+    .filter((u) => typeof u?.url === 'string' && u.url.trim().length > 0)
+    .map((u) => ({
+      url: String(u.url).trim().slice(0, 260),
+      occurrence: Number(u.occurrence ?? 1) || 1,
+      type: String(u.type || 'Employee'),
+    }))
+    .sort((a, b) => b.occurrence - a.occurrence)
+    .slice(0, 30);
+
+  const userUrls = (Array.isArray(data.data?.clients_urls) ? data.data!.clients_urls! : [])
+    .filter((u) => typeof u?.url === 'string' && u.url.trim().length > 0)
+    .map((u) => ({
+      url: String(u.url).trim().slice(0, 260),
+      occurrence: Number(u.occurrence ?? 1) || 1,
+      type: String(u.type || 'User'),
+    }))
+    .sort((a, b) => b.occurrence - a.occurrence)
+    .slice(0, 30);
+
+  const thirdPartyList = (Array.isArray(data.thirdPartyDomains) ? data.thirdPartyDomains : [])
+    .filter((t) => typeof t?.domain === 'string' && t.domain.trim().length > 0)
+    .map((t) => ({
+      domain: String(t.domain).trim().slice(0, 140),
+      occurrence: Number(t.occurrence ?? 1) || 1,
+    }))
+    .sort((a, b) => b.occurrence - a.occurrence)
+    .slice(0, 30);
+
+  const applications = (Array.isArray(data.applications) ? data.applications : [])
+    .map((a) => (typeof a === 'string' ? a : a?.keyword || ''))
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 16);
+
+  const stealerFamilies: Array<{ name: string; count: number }> = [];
+  if (data.stealerFamilies && typeof data.stealerFamilies === 'object') {
+    for (const [name, rawCount] of Object.entries(data.stealerFamilies)) {
+      const keyLower = name.toLowerCase();
+      const count = Number(rawCount ?? 0) || 0;
+      if (keyLower === 'total' || count <= 0) continue;
+      stealerFamilies.push({ name: name.trim(), count });
+    }
+    stealerFamilies.sort((a, b) => b.count - a.count);
+  } else if (Array.isArray(data.stealers)) {
+    const counts = new Map<string, number>();
+    for (const s of data.stealers) {
+      if (s?.stealer_family && s.stealer_family !== 'Unknown') {
+        counts.set(s.stealer_family, (counts.get(s.stealer_family) || 0) + 1);
+      }
+    }
+    for (const [name, count] of counts.entries()) {
+      stealerFamilies.push({ name, count });
+    }
+    stealerFamilies.sort((a, b) => b.count - a.count);
+  }
+
+  const topStealers = stealerFamilies
+    .filter((f) => f.name.toUpperCase() !== 'UNKNOWN')
+    .slice(0, 6)
+    .map((f) => f.name);
+
+  const totalUrls = Number(data.totalUrls ?? 0) || employeeUrls.length + userUrls.length;
+  const totalCorporateServices =
+    Number(data.totalCorporateServices ?? 0) || employeeUrls.length || totalUrls;
+
+  const stealersCount =
+    Number(data.total ?? 0) ||
+    employeesCompromised + usersCompromised + thirdPartyDomains;
+
+  const lastEmployeeCompromised = data.last_employee_compromised || null;
+  const lastUserCompromised = data.last_user_compromised || null;
+  const lastStealerDate =
+    lastEmployeeCompromised ||
+    lastUserCompromised ||
+    (Array.isArray(data.stealers) ? data.stealers[0]?.date_compromised : null) ||
+    null;
+
+  const antiviruses =
+    data.antiviruses && Number(data.antiviruses.total ?? 0) > 0
+      ? {
+          total: Number(data.antiviruses.total ?? 0) || 0,
+          foundPct: Number(data.antiviruses.found ?? 0) || 0,
+          notFoundPct: Number(data.antiviruses.not_found ?? 0) || 0,
+          freePct: Number(data.antiviruses.free ?? 0) || 0,
+          topList: (Array.isArray(data.antiviruses.list) ? data.antiviruses.list : [])
+            .filter((a) => typeof a?.name === 'string' && Number(a?.count ?? 0) > 0)
+            .map((a) => ({ name: String(a.name).trim(), count: Number(a.count ?? 0) }))
+            .sort((a, b) => b.count - a.count)
+            .slice(0, 8),
+        }
+      : null;
+
+  const summary =
+    employeesCompromised > 0 || usersCompromised > 0 || thirdPartyDomains > 0 || combRes.total > 0
+      ? `Hudson Rock reporta ${employeesCompromised} empleado(s), ${usersCompromised} usuario(s) y ${thirdPartyDomains} tercero(s) por infostealers${combRes.total > 0 ? `; ${combRes.total} correo(s) corporativo(s) identificados en filtraciones históricas (sin credenciales)` : ''}.`
+      : 'Sin infecciones de infostealers ni correos corporativos expuestos detectados.';
+
+  return {
+    available: true,
+    source: 'Hudson Rock Cavalier',
+    stealersCount,
+    employeesCompromised,
+    usersCompromised,
+    thirdPartyDomains,
+    totalCorporateServices,
+    totalUrls,
+    lastStealerDate,
+    lastEmployeeCompromised,
+    lastUserCompromised,
+    topStealers,
+    stealerFamilies: stealerFamilies.slice(0, 12),
+    employeeUrls,
+    userUrls,
+    thirdPartyList,
+    applications,
+    employeePasswords: parsePasswordStats(data.employeePasswords),
+    userPasswords: parsePasswordStats(data.userPasswords),
+    antiviruses,
+    exposedAccountsTotal: combRes.total,
+    exposedAccounts: combRes.accounts,
+    summary,
+  };
+}
+
+// ====================================================
+// 7B. ON-DEMAND CORPORATE EMAIL / USERNAME VERIFICATION
+// (Hudson Rock Cavalier + XposedOrNot + LeakCheck Public)
+// Strictly NO passwords or plaintext credentials returned.
+// ====================================================
+export async function checkDarkWebIdentity(rawQuery: string): Promise<DarkWebIdentityCheckResult> {
+  const query = rawQuery.trim().toLowerCase();
+  if (query.length < 3 || query.length > 120) {
+    throw new Error('Ingresa un correo electrónico o nombre de usuario válido (3 a 120 caracteres).');
+  }
+
+  const isEmail = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(query);
+  const isUsername = /^[a-z0-9._-]{3,64}$/.test(query);
+  if (!isEmail && !isUsername) {
+    throw new Error('Formato inválido. Usa un correo (ej. usuario@dominio.com) o un nombre de usuario alfanumérico.');
+  }
+
+  const queryType: 'email' | 'username' = isEmail ? 'email' : 'username';
+  const checkedAt = new Date().toISOString();
+
+  const [hudsonRock, xposedOrNot, leakCheck] = await Promise.all([
+    // 1. Hudson Rock Cavalier search-by-email / search-by-username
+    (async () => {
+      const endpoint = isEmail
+        ? `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-email?email=${encodeURIComponent(query)}`
+        : `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-username?username=${encodeURIComponent(query)}`;
+      try {
+        const res = await fetchTimed(endpoint, { headers: { Accept: 'application/json' } }, 6500);
+        if (!res.ok) {
+          return {
+            checked: false,
+            compromised: false,
+            message: `Hudson Rock respondió HTTP ${res.status}.`,
+            totalCorporateServices: 0,
+            totalUserServices: 0,
+            stealers: [],
+          };
+        }
+        const json = (await res.json()) as {
+          message?: string;
+          total_corporate_services?: number;
+          total_user_services?: number;
+          stealers?: Array<{
+            date_compromised?: string | null;
+            stealer_family?: string | null;
+            computer_name?: string | null;
+            operating_system?: string | null;
+            ip?: string | null;
+            antiviruses?: string[] | string;
+            top_logins?: string[];
+            // Explicitly NEVER read top_passwords
+          }>;
+        };
+
+        const rawStealers = Array.isArray(json.stealers) ? json.stealers : [];
+        const stealers = rawStealers.slice(0, 15).map((s) => ({
+          dateCompromised: s?.date_compromised ? String(s.date_compromised) : null,
+          stealerFamily: s?.stealer_family ? String(s.stealer_family) : null,
+          computerName: s?.computer_name ? String(s.computer_name).slice(0, 80) : null,
+          operatingSystem: s?.operating_system ? String(s.operating_system).slice(0, 100) : null,
+          ip: s?.ip ? String(s.ip).slice(0, 60) : null,
+          antiviruses: Array.isArray(s?.antiviruses)
+            ? s.antiviruses.map(String).slice(0, 8)
+            : typeof s?.antiviruses === 'string' && s.antiviruses.trim()
+              ? [s.antiviruses.trim()]
+              : [],
+          topLogins: Array.isArray(s?.top_logins)
+            ? s.top_logins.map((l) => String(l).slice(0, 120)).slice(0, 10)
+            : [],
+        }));
+
+        const totalCorp = Number(json.total_corporate_services ?? 0) || 0;
+        const totalUser = Number(json.total_user_services ?? 0) || 0;
+        const compromised = stealers.length > 0 || totalCorp > 0 || totalUser > 0;
+
+        return {
+          checked: true,
+          compromised,
+          message: compromised
+            ? `Se detectaron ${stealers.length || 1} infección(es) por infostealer asociadas a esta identidad en Hudson Rock.`
+            : 'Sin infecciones de infostealers registradas en Hudson Rock para esta identidad.',
+          totalCorporateServices: totalCorp,
+          totalUserServices: totalUser,
+          stealers,
+        };
+      } catch {
+        return {
+          checked: false,
+          compromised: false,
+          message: 'No se pudo consultar Hudson Rock en este momento.',
+          totalCorporateServices: 0,
+          totalUserServices: 0,
+          stealers: [],
+        };
+      }
+    })(),
+
+    // 2. XposedOrNot email breach lookup
+    (async () => {
+      if (!isEmail) return { checked: false, breachCount: 0, breaches: [] as string[] };
+      try {
+        const res = await fetchTimed(
+          `https://api.xposedornot.com/v1/check-email/${encodeURIComponent(query)}`,
+          { headers: { Accept: 'application/json' } },
+          6000
+        );
+        if (res.status === 404) {
+          return { checked: true, breachCount: 0, breaches: [] as string[] };
+        }
+        if (!res.ok) return { checked: false, breachCount: 0, breaches: [] as string[] };
+        const json = (await res.json()) as { breaches?: unknown; Error?: string };
+        if (json.Error) return { checked: true, breachCount: 0, breaches: [] as string[] };
+        const flat: string[] = [];
+        if (Array.isArray(json.breaches)) {
+          for (const item of json.breaches) {
+            if (Array.isArray(item)) {
+              for (const b of item) if (typeof b === 'string' && b.trim()) flat.push(b.trim());
+            } else if (typeof item === 'string' && item.trim()) {
+              flat.push(item.trim());
+            }
+          }
+        }
+        const unique = Array.from(new Set(flat)).slice(0, 40);
+        return { checked: true, breachCount: unique.length, breaches: unique };
+      } catch {
+        return { checked: false, breachCount: 0, breaches: [] as string[] };
+      }
+    })(),
+
+    // 3. LeakCheck Public API (metadata only, zero credentials)
+    (async () => {
+      try {
+        const res = await fetchTimed(
+          `https://leakcheck.io/api/public?check=${encodeURIComponent(query)}`,
+          { headers: { Accept: 'application/json' } },
+          6000
+        );
+        if (!res.ok) {
+          return {
+            checked: false,
+            foundCount: 0,
+            exposedFields: [] as string[],
+            sources: [] as Array<{ name: string; date: string | null }>,
+          };
+        }
+        const json = (await res.json()) as {
+          success?: boolean;
+          found?: number;
+          fields?: unknown[];
+          sources?: Array<{ name?: string; date?: string | null }>;
+        };
+        const foundCount = Number(json.found ?? 0) || 0;
+        const exposedFields = (Array.isArray(json.fields) ? json.fields : [])
+          .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+          .slice(0, 20);
+        const sources = (Array.isArray(json.sources) ? json.sources : [])
+          .filter((s) => typeof s?.name === 'string' && s.name.trim().length > 0)
+          .map((s) => ({
+            name: String(s.name).trim().slice(0, 100),
+            date: s.date ? String(s.date).slice(0, 20) : null,
+          }))
+          .slice(0, 25);
+
+        return { checked: true, foundCount, exposedFields, sources };
+      } catch {
+        return {
+          checked: false,
+          foundCount: 0,
+          exposedFields: [] as string[],
+          sources: [] as Array<{ name: string; date: string | null }>,
+        };
+      }
+    })(),
+  ]);
+
+  return {
+    query,
+    queryType,
+    checkedAt,
+    hudsonRock,
+    xposedOrNot,
+    leakCheck,
+  };
 }
 
 // ====================================================
