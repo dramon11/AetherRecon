@@ -147,6 +147,187 @@ async function queryDoh(
   return fallbackResult || { status: -1, answers: [] };
 }
 
+function parseGeoPayload(
+  provId: string,
+  ip: string,
+  raw: Record<string, unknown>
+): GeoAsnInfo | null {
+  // Parse RIPEstat MaxMind GeoLite & RIPEstat RIR Geo formats
+  if (
+    provId === 'geo_ripestat_maxmind' ||
+    provId === 'geo_ripestat_rir' ||
+    (raw.data && typeof raw.data === 'object' && 'located_resources' in (raw.data as Record<string, unknown>))
+  ) {
+    const d = raw.data as {
+      located_resources?: Array<{
+        location?: string;
+        locations?: Array<{ country?: string; city?: string; latitude?: number; longitude?: number }>;
+      }>;
+    };
+    const firstRes = d.located_resources?.[0];
+    const loc = firstRes?.locations?.[0];
+    const cc = (loc?.country || firstRes?.location || '').trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX' && cc !== 'EU') {
+      return {
+        ip,
+        countryCode: cc,
+        countryName: isoCodeToSpanishName(cc),
+        flag: countryCodeToFlag(cc),
+        city: loc?.city || 'N/D',
+        region: '',
+        isp: 'Desconocido',
+        org: 'Desconocida',
+        asn: 'N/D',
+        latitude: typeof loc?.latitude === 'number' ? loc.latitude : null,
+        longitude: typeof loc?.longitude === 'number' ? loc.longitude : null,
+        source: 'ripestat',
+      };
+    }
+    return null;
+  }
+
+  // Parse RDAP IP fallback payload (country field)
+  if (provId === 'geo_rdap_ip' && typeof raw.country === 'string' && /^[A-Za-z]{2}$/.test(raw.country.trim())) {
+    const cc = raw.country.trim().toUpperCase();
+    if (cc !== 'XX' && cc !== 'EU') {
+      return {
+        ip,
+        countryCode: cc,
+        countryName: isoCodeToSpanishName(cc),
+        flag: countryCodeToFlag(cc),
+        city: 'N/D',
+        region: '',
+        isp: 'Desconocido',
+        org: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Desconocida',
+        asn: 'N/D',
+        latitude: null,
+        longitude: null,
+        source: 'ripestat',
+      };
+    }
+    return null;
+  }
+
+  // Parse GeoJS / ipwho.is / ipinfo.io / generic JSON geo payloads
+  if (raw.success === false) return null;
+
+  const ccRaw =
+    (typeof raw.country_code === 'string' && raw.country_code) ||
+    (typeof raw.countryCode === 'string' && raw.countryCode) ||
+    (typeof raw.country === 'string' && raw.country.length === 2 ? raw.country : '');
+  const cc = ccRaw.trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(cc) || cc === 'XX') return null;
+
+  const conn = (raw.connection && typeof raw.connection === 'object' ? raw.connection : null) as
+    | { asn?: number | string; org?: string; isp?: string }
+    | null;
+
+  let asn = 'N/D';
+  let orgName = 'Desconocida';
+  if (conn?.asn) {
+    asn = `AS${String(conn.asn).replace(/^AS/i, '')}`;
+    orgName = conn.org || conn.isp || 'Desconocida';
+  } else if (raw.asn) {
+    asn = `AS${String(raw.asn).replace(/^AS/i, '')}`;
+    orgName =
+      (typeof raw.organization_name === 'string' && raw.organization_name) ||
+      (typeof raw.organization === 'string' ? raw.organization.replace(/^AS\d+\s+/i, '').trim() : '') ||
+      'Desconocida';
+  } else if (typeof raw.org === 'string' && raw.org.trim()) {
+    const parts = raw.org.trim().split(' ');
+    if (parts[0]?.startsWith('AS')) {
+      asn = parts[0];
+      orgName = parts.slice(1).join(' ') || raw.org;
+    } else {
+      orgName = raw.org;
+    }
+  }
+
+  const [locLat, locLon] = typeof raw.loc === 'string' ? raw.loc.split(',') : [];
+  const latVal =
+    typeof raw.latitude === 'number'
+      ? raw.latitude
+      : typeof raw.latitude === 'string'
+        ? Number(raw.latitude)
+        : locLat
+          ? Number(locLat)
+          : NaN;
+  const lonVal =
+    typeof raw.longitude === 'number'
+      ? raw.longitude
+      : typeof raw.longitude === 'string'
+        ? Number(raw.longitude)
+        : locLon
+          ? Number(locLon)
+          : NaN;
+
+  const sourceMap: Record<string, GeoAsnInfo['source']> = {
+    geo_geojs: 'geojs.io',
+    geo_ipwho: 'ipwho.is',
+    geo_ipinfo: 'ipinfo.io',
+  };
+
+  const countryFallback =
+    typeof raw.country === 'string' && raw.country.length > 2
+      ? raw.country
+      : typeof raw.countryName === 'string'
+        ? raw.countryName
+        : undefined;
+
+  return {
+    ip,
+    countryCode: cc,
+    countryName: isoCodeToSpanishName(cc, countryFallback),
+    flag: countryCodeToFlag(cc),
+    city:
+      (typeof raw.city === 'string' && raw.city) ||
+      (typeof raw.cityName === 'string' && raw.cityName) ||
+      (typeof raw.region === 'string' && raw.region) ||
+      'N/D',
+    region: (typeof raw.region === 'string' && raw.region) || '',
+    isp: conn?.isp || orgName || 'Desconocido',
+    org: orgName || 'Desconocida',
+    asn,
+    latitude: Number.isFinite(latVal) ? latVal : null,
+    longitude: Number.isFinite(lonVal) ? lonVal : null,
+    source: sourceMap[provId] || 'geojs.io',
+  };
+}
+
+function isRealValue(v: string | null | undefined): boolean {
+  if (!v) return false;
+  const clean = v.trim().toLowerCase();
+  return clean.length > 0 && clean !== 'n/d' && clean !== 'desconocido' && clean !== 'desconocida' && clean !== 'unknown';
+}
+
+function mergeGeoCandidates(ip: string, candidates: GeoAsnInfo[]): GeoAsnInfo | null {
+  const valid = candidates.filter((c) => /^[A-Z]{2}$/.test(c.countryCode) && c.countryCode !== 'XX');
+  if (valid.length === 0) return null;
+
+  // Prefer candidate with full metadata (country + city + org/asn)
+  const scoreCandidate = (g: GeoAsnInfo) =>
+    (isRealValue(g.city) ? 3 : 0) +
+    (isRealValue(g.org) ? 2 : 0) +
+    (isRealValue(g.asn) ? 2 : 0) +
+    (g.latitude !== null && g.longitude !== null ? 1 : 0);
+
+  const ranked = [...valid].sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+  const best: GeoAsnInfo = { ...ranked[0], ip };
+
+  // Fill any missing metadata fields from secondary providers
+  for (const alt of ranked.slice(1)) {
+    if (!isRealValue(best.city) && isRealValue(alt.city)) best.city = alt.city;
+    if (!isRealValue(best.region) && isRealValue(alt.region)) best.region = alt.region;
+    if (!isRealValue(best.org) && isRealValue(alt.org)) best.org = alt.org;
+    if (!isRealValue(best.isp) && isRealValue(alt.isp)) best.isp = alt.isp;
+    if (!isRealValue(best.asn) && isRealValue(alt.asn)) best.asn = alt.asn;
+    if (best.latitude === null && alt.latitude !== null) best.latitude = alt.latitude;
+    if (best.longitude === null && alt.longitude !== null) best.longitude = alt.longitude;
+  }
+
+  return best;
+}
+
 async function fetchGeoAsn(ip: string, env?: WorkerEnv): Promise<GeoAsnInfo> {
   const empty: GeoAsnInfo = {
     ip,
@@ -176,130 +357,41 @@ async function fetchGeoAsn(ip: string, env?: WorkerEnv): Promise<GeoAsnInfo> {
           { id: 'geo_ripestat_rir', template: 'https://stat.ripe.net/data/rir-geo/data.json?resource={ip}', timeoutMs: 4500 },
         ];
 
-  for (const prov of geoPlan) {
-    const url = buildProviderUrl(prov.template, { ip });
-    try {
-      const res = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, prov.timeoutMs);
-      if (!res.ok) continue;
-      const raw = (await res.json()) as Record<string, unknown>;
-
-      // Parse RIPEstat MaxMind GeoLite format
-      if (prov.id === 'geo_ripestat_maxmind' || (raw.data && typeof raw.data === 'object' && 'located_resources' in (raw.data as Record<string, unknown>))) {
-        const d = raw.data as {
-          located_resources?: Array<{
-            location?: string;
-            locations?: Array<{ country?: string; city?: string; latitude?: number; longitude?: number }>;
-          }>;
-        };
-        const firstRes = d.located_resources?.[0];
-        const loc = firstRes?.locations?.[0];
-        const cc = (loc?.country || firstRes?.location || '').trim().toUpperCase();
-        if (/^[A-Z]{2}$/.test(cc) && cc !== 'XX' && cc !== 'EU') {
-          return {
-            ip,
-            countryCode: cc,
-            countryName: isoCodeToSpanishName(cc),
-            flag: countryCodeToFlag(cc),
-            city: loc?.city || 'N/D',
-            region: '',
-            isp: 'Desconocido',
-            org: 'Desconocida',
-            asn: 'N/D',
-            latitude: typeof loc?.latitude === 'number' ? loc.latitude : null,
-            longitude: typeof loc?.longitude === 'number' ? loc.longitude : null,
-            source: 'ripestat',
-          };
-        }
-        continue;
+  // Query all enabled GeoIP providers in parallel so transient rate-limits or timeouts never drop country/flag
+  const settled = await Promise.all(
+    geoPlan.map(async (prov): Promise<GeoAsnInfo | null> => {
+      const url = buildProviderUrl(prov.template, { ip });
+      try {
+        const res = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } }, prov.timeoutMs);
+        if (!res.ok) return null;
+        const raw = (await res.json()) as Record<string, unknown>;
+        return parseGeoPayload(prov.id, ip, raw);
+      } catch {
+        return null;
       }
+    })
+  );
 
-      // Parse GeoJS / ipwho.is / ipinfo.io / generic JSON geo payloads
-      if (raw.success === false) continue;
+  const merged = mergeGeoCandidates(
+    ip,
+    settled.filter((g): g is GeoAsnInfo => Boolean(g))
+  );
+  if (merged) return merged;
 
-      const ccRaw =
-        (typeof raw.country_code === 'string' && raw.country_code) ||
-        (typeof raw.countryCode === 'string' && raw.countryCode) ||
-        (typeof raw.country === 'string' && raw.country.length === 2 ? raw.country : '');
-      const cc = ccRaw.trim().toUpperCase();
-      if (!/^[A-Z]{2}$/.test(cc) || cc === 'XX') continue;
-
-      const conn = (raw.connection && typeof raw.connection === 'object' ? raw.connection : null) as
-        | { asn?: number | string; org?: string; isp?: string }
-        | null;
-
-      let asn = 'N/D';
-      let orgName = 'Desconocida';
-      if (conn?.asn) {
-        asn = `AS${String(conn.asn).replace(/^AS/i, '')}`;
-        orgName = conn.org || conn.isp || 'Desconocida';
-      } else if (raw.asn) {
-        asn = `AS${String(raw.asn).replace(/^AS/i, '')}`;
-        orgName =
-          (typeof raw.organization_name === 'string' && raw.organization_name) ||
-          (typeof raw.organization === 'string' ? raw.organization.replace(/^AS\d+\s+/i, '').trim() : '') ||
-          'Desconocida';
-      } else if (typeof raw.org === 'string' && raw.org.trim()) {
-        const parts = raw.org.trim().split(' ');
-        if (parts[0]?.startsWith('AS')) {
-          asn = parts[0];
-          orgName = parts.slice(1).join(' ') || raw.org;
-        } else {
-          orgName = raw.org;
-        }
-      }
-
-      const [locLat, locLon] = typeof raw.loc === 'string' ? raw.loc.split(',') : [];
-      const latVal =
-        typeof raw.latitude === 'number'
-          ? raw.latitude
-          : typeof raw.latitude === 'string'
-            ? Number(raw.latitude)
-            : locLat
-              ? Number(locLat)
-              : NaN;
-      const lonVal =
-        typeof raw.longitude === 'number'
-          ? raw.longitude
-          : typeof raw.longitude === 'string'
-            ? Number(raw.longitude)
-            : locLon
-              ? Number(locLon)
-              : NaN;
-
-      const sourceMap: Record<string, GeoAsnInfo['source']> = {
-        geo_geojs: 'geojs.io',
-        geo_ipwho: 'ipwho.is',
-        geo_ipinfo: 'ipinfo.io',
-      };
-
-      const countryFallback =
-        typeof raw.country === 'string' && raw.country.length > 2
-          ? raw.country
-          : typeof raw.countryName === 'string'
-            ? raw.countryName
-            : undefined;
-
-      return {
-        ip,
-        countryCode: cc,
-        countryName: isoCodeToSpanishName(cc, countryFallback),
-        flag: countryCodeToFlag(cc),
-        city:
-          (typeof raw.city === 'string' && raw.city) ||
-          (typeof raw.cityName === 'string' && raw.cityName) ||
-          (typeof raw.region === 'string' && raw.region) ||
-          'N/D',
-        region: (typeof raw.region === 'string' && raw.region) || '',
-        isp: conn?.isp || orgName || 'Desconocido',
-        org: orgName || 'Desconocida',
-        asn,
-        latitude: Number.isFinite(latVal) ? latVal : null,
-        longitude: Number.isFinite(lonVal) ? lonVal : null,
-        source: sourceMap[prov.id] || 'geojs.io',
-      };
-    } catch {
-      continue;
+  // Last-resort authoritative RDAP IP lookup if all GeoIP APIs were temporarily rate-limited
+  try {
+    const rdapRes = await fetchWithTimeout(
+      `https://rdap.org/ip/${encodeURIComponent(ip)}`,
+      { headers: { Accept: 'application/rdap+json, application/json' } },
+      5000
+    );
+    if (rdapRes.ok) {
+      const raw = (await rdapRes.json()) as Record<string, unknown>;
+      const fromRdap = parseGeoPayload('geo_rdap_ip', ip, raw);
+      if (fromRdap) return fromRdap;
     }
+  } catch {
+    // Fallback to empty (caller may still preserve last-known-good geo on re-scan)
   }
 
   return empty;
@@ -1464,6 +1556,8 @@ function calculateTenFactorScore(params: {
   compromisedIps: CorrelatedIOC[];
   abuseConfidenceScore: number;
   vtMaliciousCount: number;
+  urlhausMaliciousCount?: number;
+  extraFlaggedSources?: string[];
   isTorExit: boolean;
   httpSecurity?: HttpSecurityAudit;
   rdap?: RdapDomainInfo | null;
@@ -1484,6 +1578,8 @@ function calculateTenFactorScore(params: {
     compromisedIps,
     abuseConfidenceScore,
     vtMaliciousCount,
+    urlhausMaliciousCount = 0,
+    extraFlaggedSources = [],
     isTorExit,
     httpSecurity,
     rdap,
@@ -1550,10 +1646,12 @@ function calculateTenFactorScore(params: {
   const cveCount = shodan.vulns.length;
   const kevHits = cveIntel.filter((c) => c.inCisaKev);
   const highEpssHits = cveIntel.filter((c) => !c.inCisaKev && (c.epssScore ?? 0) >= 0.4);
+  const medEpssHits = cveIntel.filter((c) => !c.inCisaKev && (c.epssScore ?? 0) >= 0.1 && (c.epssScore ?? 0) < 0.4);
   const f2Score = clamp(
     100 -
-      kevHits.length * 35 -
-      highEpssHits.length * 15 -
+      kevHits.length * 38 -
+      highEpssHits.length * 16 -
+      medEpssHits.length * 6 -
       Math.min(cveCount, 10) * 8 -
       (cveCount > 10 ? 10 : 0)
   );
@@ -1574,7 +1672,7 @@ function calculateTenFactorScore(params: {
       ? ['Priorizar parcheo según probabilidad EPSS y verificar versiones de software expuestas.']
       : ['Continuar con escaneos autenticados y gestión continua de parches.'];
 
-  // 3. Estado de certificados SSL/TLS & Cabeceras HTTP (weight 8%)
+  // 3. Estado de certificados SSL/TLS, Cabeceras HTTP & Mozilla Observatory (weight 9%)
   let f3Score = 88;
   const f3Findings: string[] = [];
   const f3Recs: string[] = [];
@@ -1594,7 +1692,7 @@ function calculateTenFactorScore(params: {
       );
       f3Recs.push('Habilitar HSTS y mantener TLS 1.2/1.3 exclusivo.');
     } else {
-      f3Score = 55;
+      f3Score = 50;
       f3Findings.push('No se encontraron certificados válidos en registros CT públicos ni respuesta HTTPS.');
       f3Recs.push('Implementar TLS válido en todos los endpoints HTTP expuestos.');
     }
@@ -1602,7 +1700,7 @@ function calculateTenFactorScore(params: {
     const activePortsForTls = shodan.ports.filter((p) => p.state !== 'Filtrado' && p.state !== 'Cerrado');
     const has443 = activePortsForTls.some((p) => p.port === 443 || p.port === 8443);
     const has80Only = activePortsForTls.some((p) => p.port === 80) && !has443;
-    f3Score = has80Only ? 60 : 90;
+    f3Score = has80Only ? 58 : 90;
     f3Findings.push(
       has80Only
         ? 'La IP expone HTTP (80) sin HTTPS (443) detectado.'
@@ -1612,7 +1710,7 @@ function calculateTenFactorScore(params: {
   }
   if (httpSecurity?.reachable) {
     const missingHeaders = httpSecurity.headers.filter((h) => h.status === 'missing').map((h) => h.name);
-    f3Score = clamp(f3Score * 0.72 + httpSecurity.score * 0.28);
+    f3Score = clamp(f3Score * 0.7 + httpSecurity.score * 0.3);
     f3Findings.push(
       `Auditoría HTTP: ${httpSecurity.score}/100${httpSecurity.wafDetected ? ` · WAF/CDN: ${httpSecurity.wafDetected}` : ''}${missingHeaders.length ? ` · Faltantes: ${missingHeaders.slice(0, 3).join(', ')}` : ' · Cabeceras de seguridad completas'}.`
     );
@@ -1621,7 +1719,7 @@ function calculateTenFactorScore(params: {
     }
   }
   if (webObservatory?.observatoryAvailable && webObservatory.score !== null) {
-    f3Score = clamp(f3Score * 0.7 + webObservatory.score * 0.3);
+    f3Score = clamp(f3Score * 0.68 + webObservatory.score * 0.32);
     f3Findings.push(
       `Mozilla HTTP Observatory v2: Grado ${webObservatory.grade} (${webObservatory.score}/100 · ${webObservatory.testsPassed}/${webObservatory.testsQuantity} pruebas aprobadas).`
     );
@@ -1685,14 +1783,14 @@ function calculateTenFactorScore(params: {
     f4Score = clamp(f4Score + 5);
     f4Findings.push(`RPKI/ROA BGP válido para ${advancedSignals.rpkiPrefix || 'el prefijo'} (${advancedSignals.rpkiAsn || 'ASN'}), protegiendo contra secuestro de rutas.`);
   } else if (advancedSignals?.rpkiStatus === 'invalid') {
-    f4Score = clamp(f4Score - 15);
+    f4Score = clamp(f4Score - 20);
     f4Findings.push(`ALERTA RPKI INVÁLIDO para ${advancedSignals.rpkiPrefix || 'el prefijo'} (${advancedSignals.rpkiAsn || 'ASN'}): riesgo de anomalía o secuestro BGP.`);
     f4Recs.push('Corregir registro ROA/RPKI del prefijo BGP con el ISP o RIR (ARIN/LACNIC/RIPE).');
   } else if (advancedSignals?.rpkiStatus === 'unknown') {
     f4Findings.push(`Prefijo BGP ${advancedSignals.rpkiPrefix || ''} sin firma ROA/RPKI publicada.`);
   }
 
-  // 5. Seguridad de correo (SPF/DKIM/DMARC/MTA-STS/BIMI) (weight 9%)
+  // 5. Seguridad de correo (SPF/DKIM/DMARC/MTA-STS/BIMI) (weight 8%)
   let f5Score = 85;
   const f5Findings: string[] = [];
   const f5Recs: string[] = [];
@@ -1717,38 +1815,66 @@ function calculateTenFactorScore(params: {
     f5Recs.push('Evaluar el dominio corporativo asociado si esta IP envía correo SMTP.');
   }
 
-  // 6. Reputación IP/dominio (DNSBL) (weight 10%)
+  // 6. Reputación IP/dominio (DNSBL, AbuseIPDB, GreyNoise & CrowdSec) (weight 10%)
   const listedDnsbl = dnsbl.filter((d) => d.listed);
-  const f6Score = clamp(100 - listedDnsbl.length * 35 - Math.round(abuseConfidenceScore * 0.4));
-  const f6Findings = listedDnsbl.length
-    ? [`Listado en ${listedDnsbl.length} listas DNSBL: ${listedDnsbl.map((d) => d.provider).join(', ')}.`]
-    : ['Limpio en Spamhaus ZEN, SpamCop y Barracuda BRBL.'];
-  const f6Recs = listedDnsbl.length
-    ? ['Investigar tráfico saliente comprometido, remediar causa raíz y solicitar delisting en las DNSBL afectadas.']
-    : ['Monitorear continuamente reputación de IP y alertas de abuso.'];
+  const greyNoiseFlagged = extraFlaggedSources.includes('GreyNoise Community');
+  const crowdSecFlagged = extraFlaggedSources.includes('CrowdSec CTI');
+  const f6Score = clamp(
+    100 -
+      listedDnsbl.length * 35 -
+      Math.round(abuseConfidenceScore * 0.45) -
+      (greyNoiseFlagged ? 25 : 0) -
+      (crowdSecFlagged ? 25 : 0)
+  );
+  const f6Findings: string[] = [];
+  if (listedDnsbl.length > 0) {
+    f6Findings.push(`Listado en ${listedDnsbl.length} listas DNSBL: ${listedDnsbl.map((d) => d.provider).join(', ')}.`);
+  } else {
+    f6Findings.push('Limpio en Spamhaus ZEN, SpamCop y Barracuda BRBL.');
+  }
+  if (abuseConfidenceScore > 0) {
+    f6Findings.push(`AbuseIPDB reporta un índice de abuso de ${abuseConfidenceScore}%.`);
+  }
+  if (greyNoiseFlagged) f6Findings.push('GreyNoise Community clasifica esta IP con actividad de escaneo malicioso.');
+  if (crowdSecFlagged) f6Findings.push('CrowdSec CTI reporta comportamiento atacante/sospechoso en su red comunitaria.');
 
-  // 7. Presencia en feeds de amenazas (weight 14%)
+  const f6Recs =
+    f6Score < 85
+      ? ['Investigar tráfico saliente comprometido, remediar causa raíz y solicitar delisting en las listas afectadas.']
+      : ['Monitorear continuamente reputación de IP y alertas de abuso.'];
+
+  // 7. Presencia en feeds de amenazas (8 feeds + URLhaus + VT + OTX + URLScan) (weight 14%)
   const threatIocs = iocs.filter((i) => i.type !== 'cve');
+  const urlscanFlagged = extraFlaggedSources.includes('URLScan.io');
+  const otxFlagged = extraFlaggedSources.includes('AlienVault OTX');
   const f7Score = clamp(
     100 -
       compromisedIps.length * 45 -
       threatIocs.length * 20 -
       vtMaliciousCount * 12 -
+      urlhausMaliciousCount * 25 -
+      (urlscanFlagged ? 20 : 0) -
+      (otxFlagged ? 12 : 0) -
       (isTorExit ? 15 : 0)
   );
-  const f7Findings =
-    compromisedIps.length > 0 || threatIocs.length > 0
-      ? [
-          `${compromisedIps.length} coincidencias de IP comprometida y ${threatIocs.length} IOCs correlacionados en feeds de amenazas.`,
-          ...(isTorExit ? ['La IP coincide con un nodo de salida activo de la red Tor.'] : []),
-        ]
-      : ['Sin coincidencias en los 8 feeds de inteligencia de amenazas (incluyendo OpenPhish y URLhaus).'];
+  const f7Findings: string[] = [];
+  if (compromisedIps.length > 0 || threatIocs.length > 0 || urlhausMaliciousCount > 0 || urlscanFlagged || otxFlagged) {
+    f7Findings.push(
+      `${compromisedIps.length} coincidencia(s) de IP comprometida y ${threatIocs.length} IOC(s) correlacionados en feeds de amenazas.`
+    );
+    if (urlhausMaliciousCount > 0) f7Findings.push(`URLhaus detectó ${urlhausMaliciousCount} URL(s) maliciosas asociadas.`);
+    if (urlscanFlagged) f7Findings.push('URLScan.io reporta capturas recientes clasificadas como maliciosas.');
+    if (otxFlagged) f7Findings.push('AlienVault OTX registra múltiples pulsos de amenazas activos.');
+    if (isTorExit) f7Findings.push('La IP coincide con un nodo de salida activo de la red Tor.');
+  } else {
+    f7Findings.push('Sin coincidencias en los 8 feeds de inteligencia de amenazas (incluyendo OpenPhish y URLhaus).');
+  }
   const f7Recs =
     f7Score < 80
       ? ['Aislar el activo de inmediato, auditar conexiones activas y bloquear IOCs en firewall/SIEM.']
       : ['Mantener sincronización periódica de feeds de amenazas y correlación NetFlow.'];
 
-  // 8. Subdominios expuestos y riesgos de takeover (weight 8%)
+  // 8. Subdominios expuestos y riesgos de takeover (weight 7%)
   const takeoverCount = subdomains.filter((s) => s.takeoverRisk).length;
   const f8Score =
     subdomains.length > 0
@@ -1771,12 +1897,18 @@ function calculateTenFactorScore(params: {
       ? ['Eliminar inmediatamente los registros CNAME colgantes o reclamar los recursos cloud correspondientes.']
       : ['Revisar inventario de subdominios/hostnames asociados a la IP y desmantelar activos huérfanos regularmente.'];
 
-  // 9. Historial de filtraciones, Dark Web & Infostealers (weight 7%)
+  // 9. Historial de filtraciones, Dark Web, Infostealers & Correos Expuestos (weight 8%)
   const empComp = darkWebIntel?.available ? darkWebIntel.employeesCompromised : 0;
   const usrComp = darkWebIntel?.available ? darkWebIntel.usersCompromised : 0;
+  const thirdPartyComp = darkWebIntel?.available ? darkWebIntel.thirdPartyDomains : 0;
+  const exposedAccCount = darkWebIntel?.available
+    ? darkWebIntel.exposedAccountsTotal || darkWebIntel.exposedAccounts?.length || 0
+    : 0;
   const infostealerPenalty =
-    (empComp > 0 ? Math.min(45, 18 + Math.round(Math.log2(empComp + 1) * 7)) : 0) +
-    (usrComp > 0 ? Math.min(20, Math.round(Math.log2(usrComp + 1) * 3)) : 0);
+    (empComp > 0 ? Math.min(48, 18 + Math.round(Math.log2(empComp + 1) * 8)) : 0) +
+    (usrComp > 0 ? Math.min(20, Math.round(Math.log2(usrComp + 1) * 3)) : 0) +
+    (thirdPartyComp > 0 ? Math.min(12, Math.round(Math.log2(thirdPartyComp + 1) * 2.5)) : 0) +
+    (exposedAccCount > 0 ? Math.min(18, 6 + Math.round(Math.log2(exposedAccCount + 1) * 2.5)) : 0);
   const f9Score = clamp(100 - Math.min(breaches.breachCount, 5) * 14 - infostealerPenalty);
   const f9Findings: string[] = [];
   if (breaches.breachCount > 0) {
@@ -1785,14 +1917,19 @@ function calculateTenFactorScore(params: {
     f9Findings.push(`Sin filtraciones públicas registradas en ${breaches.source}.`);
   }
   if (darkWebIntel?.available) {
-    if (empComp > 0 || usrComp > 0) {
+    if (empComp > 0 || usrComp > 0 || thirdPartyComp > 0) {
       f9Findings.push(
-        `Dark Web / Infostealers (Hudson Rock): ${empComp} empleado(s) y ${usrComp} usuario(s) comprometidos${
+        `Dark Web / Infostealers (Hudson Rock): ${empComp} empleado(s), ${usrComp} usuario(s) y ${thirdPartyComp} tercero(s) comprometidos${
           darkWebIntel.topStealers.length ? ` (${darkWebIntel.topStealers.slice(0, 3).join(', ')})` : ''
         }.`
       );
     } else {
       f9Findings.push('Hudson Rock Cavalier: sin registros de infostealers ni credenciales corporativas robadas.');
+    }
+    if (exposedAccCount > 0) {
+      f9Findings.push(
+        `Filtraciones históricas (ProxyNova COMB): ${exposedAccCount} correo(s) corporativo(s) identificados (sin credenciales almacenadas).`
+      );
     }
   }
   const f9Recs =
@@ -1800,8 +1937,8 @@ function calculateTenFactorScore(params: {
       ? [
           'Forzar restablecimiento inmediato de contraseñas y revocación de sesiones/cookies para empleados afectados por infostealers, además de exigir MFA resistente a phishing (FIDO2) y escaneo EDR.',
         ]
-      : breaches.breachCount > 0 || usrComp > 0
-        ? ['Forzar rotación de credenciales corporativas, activar MFA resistente a phishing y monitorear credenciales filtradas.']
+      : breaches.breachCount > 0 || usrComp > 0 || exposedAccCount > 0
+        ? ['Forzar rotación de credenciales corporativas expuestas, activar MFA resistente a phishing y monitorear identidades filtradas.']
         : ['Mantener políticas de contraseñas robustas y autenticación multifactor obligatoria.'];
 
   // 10. Exposición de servicios sensibles o mal configurados (weight 9%)
@@ -1815,11 +1952,13 @@ function calculateTenFactorScore(params: {
   const filteredSensitive = shodan.ports.filter(
     (p) => SENSITIVE_PORTS.has(p.port) && (p.state === 'Filtrado' || p.state === 'Cerrado')
   );
+  const cookiePenalty = (httpSecurity?.cookieIssues?.length ?? 0) >= 3 ? 6 : 0;
   const f10Score = clamp(
     100 -
       exposedSensitiveOpen.length * 28 -
       exposedSensitiveUnverified.length * 10 -
-      (shodan.tags.includes('self-signed') ? 10 : 0)
+      (shodan.tags.includes('self-signed') ? 10 : 0) -
+      cookiePenalty
   );
   const f10Findings =
     exposedSensitiveOpen.length > 0
@@ -1839,25 +1978,94 @@ function calculateTenFactorScore(params: {
   const factors: RiskFactorBreakdown[] = [
     { id: 1, key: 'ports', name: 'Exposición de puertos y servicios', score: f1Score, weight: 13, status: factorStatus(f1Score), findings: f1Findings, recommendations: f1Recs },
     { id: 2, key: 'cves', name: 'Vulnerabilidades conocidas (CVEs)', score: f2Score, weight: 14, status: factorStatus(f2Score), findings: f2Findings, recommendations: f2Recs },
-    { id: 3, key: 'ssl', name: 'Estado de certificados SSL/TLS', score: f3Score, weight: 8, status: factorStatus(f3Score), findings: f3Findings, recommendations: f3Recs },
-    { id: 4, key: 'dns', name: 'Higiene DNS y configuración', score: f4Score, weight: 8, status: factorStatus(f4Score), findings: f4Findings, recommendations: f4Recs },
-    { id: 5, key: 'email', name: 'Seguridad de correo (SPF/DKIM/DMARC)', score: f5Score, weight: 9, status: factorStatus(f5Score), findings: f5Findings, recommendations: f5Recs },
-    { id: 6, key: 'dnsbl', name: 'Reputación IP/dominio (DNSBL)', score: f6Score, weight: 10, status: factorStatus(f6Score), findings: f6Findings, recommendations: f6Recs },
+    { id: 3, key: 'ssl', name: 'Estado de certificados SSL/TLS y Web', score: f3Score, weight: 9, status: factorStatus(f3Score), findings: f3Findings, recommendations: f3Recs },
+    { id: 4, key: 'dns', name: 'Higiene DNS, RDAP y RPKI', score: f4Score, weight: 8, status: factorStatus(f4Score), findings: f4Findings, recommendations: f4Recs },
+    { id: 5, key: 'email', name: 'Seguridad de correo (SPF/DKIM/DMARC/MTA-STS)', score: f5Score, weight: 8, status: factorStatus(f5Score), findings: f5Findings, recommendations: f5Recs },
+    { id: 6, key: 'dnsbl', name: 'Reputación IP/dominio (DNSBL & CTI)', score: f6Score, weight: 10, status: factorStatus(f6Score), findings: f6Findings, recommendations: f6Recs },
     { id: 7, key: 'threat_feeds', name: 'Presencia en feeds de amenazas', score: f7Score, weight: 14, status: factorStatus(f7Score), findings: f7Findings, recommendations: f7Recs },
-    { id: 8, key: 'subdomains', name: 'Subdominios expuestos y riesgos de takeover', score: f8Score, weight: 8, status: factorStatus(f8Score), findings: f8Findings, recommendations: f8Recs },
-    { id: 9, key: 'breaches', name: 'Historial de filtraciones / data breaches', score: f9Score, weight: 7, status: factorStatus(f9Score), findings: f9Findings, recommendations: f9Recs },
+    { id: 8, key: 'subdomains', name: 'Subdominios expuestos y riesgos de takeover', score: f8Score, weight: 7, status: factorStatus(f8Score), findings: f8Findings, recommendations: f8Recs },
+    { id: 9, key: 'breaches', name: 'Filtraciones, Dark Web e Infostealers', score: f9Score, weight: 8, status: factorStatus(f9Score), findings: f9Findings, recommendations: f9Recs },
     { id: 10, key: 'sensitive', name: 'Exposición de servicios sensibles o mal configurados', score: f10Score, weight: 9, status: factorStatus(f10Score), findings: f10Findings, recommendations: f10Recs },
   ];
 
   const totalWeight = factors.reduce((acc, f) => acc + f.weight, 0);
-  const weighted = factors.reduce((acc, f) => acc + f.score * f.weight, 0) / totalWeight;
-  const riskScore = clamp(weighted);
+  const rawWeighted = clamp(factors.reduce((acc, f) => acc + f.score * f.weight, 0) / totalWeight);
+
+  // Enterprise severity guardrails so critical findings (active compromise, CISA KEV,
+  // open critical ports, employee infostealers, invalid RPKI) realistically cap the global score
+  // and govern the threat verdict consistently.
+  let riskScore = rawWeighted;
+  const applyCap = (cap: number, factorIdx: number, reason: string) => {
+    if (riskScore > cap) {
+      riskScore = cap;
+      factors[factorIdx].findings.push(`Tope de severidad aplicado al puntaje global (máx. ${cap}/100): ${reason}`);
+    }
+  };
+
+  const isCompromisedSignal =
+    compromisedIps.length > 0 ||
+    vtMaliciousCount >= 2 ||
+    abuseConfidenceScore >= 50 ||
+    listedDnsbl.length >= 2 ||
+    urlhausMaliciousCount > 0 ||
+    kevHits.length >= 2 ||
+    (kevHits.length >= 1 && critOpenPorts.length >= 1);
+
+  if (isCompromisedSignal) {
+    applyCap(
+      49,
+      compromisedIps.length > 0 || urlhausMaliciousCount > 0 ? 6 : kevHits.length > 0 ? 1 : 5,
+      'evidencia activa de compromiso, explotación CISA KEV o listado crítico en feeds de amenazas.'
+    );
+  }
+  if (kevHits.length >= 1) {
+    applyCap(59, 1, `${kevHits.length} vulnerabilidad(es) activamente explotada(s) en catálogo CISA KEV.`);
+  }
+  if (threatIocs.length > 0 || listedDnsbl.length > 0 || isTorExit || extraFlaggedSources.length > 0) {
+    applyCap(69, 6, 'coincidencia en feeds de amenazas, listas negras DNSBL o inteligencia externa.');
+  }
+  if (critOpenPorts.length > 0) {
+    applyCap(
+      critOpenPorts.length >= 2 ? 64 : 74,
+      0,
+      `${critOpenPorts.length} puerto(s) crítico(s) confirmado(s) abiertos a Internet.`
+    );
+  }
+  if (takeoverCount > 0) {
+    applyCap(74, 7, `${takeoverCount} subdominio(s) con riesgo activo de Subdomain Takeover.`);
+  }
+  if (advancedSignals?.rpkiStatus === 'invalid') {
+    applyCap(74, 3, 'prefijo BGP con validación RPKI/ROA inválida (riesgo de secuestro de ruta).');
+  }
+  if (ssl.status === 'Expirado') {
+    applyCap(74, 2, 'certificado SSL/TLS expirado.');
+  }
+  if (empComp > 0) {
+    applyCap(
+      empComp >= 10 ? 69 : 79,
+      8,
+      `${empComp} empleado(s) comprometidos por malware infostealer en Dark Web (Hudson Rock).`
+    );
+  }
+
   const riskGrade = computeRiskGrade(riskScore);
 
   let threatVerdict: ThreatVerdict = 'Limpio';
-  if (compromisedIps.length > 0 || vtMaliciousCount >= 2 || abuseConfidenceScore >= 50 || listedDnsbl.length >= 2) {
+  if (isCompromisedSignal) {
     threatVerdict = 'Comprometido';
-  } else if (threatIocs.length > 0 || listedDnsbl.length > 0 || takeoverCount > 0 || riskScore < 65 || isTorExit) {
+  } else if (
+    kevHits.length > 0 ||
+    threatIocs.length > 0 ||
+    listedDnsbl.length > 0 ||
+    extraFlaggedSources.length > 0 ||
+    critOpenPorts.length > 0 ||
+    takeoverCount > 0 ||
+    empComp > 0 ||
+    advancedSignals?.rpkiStatus === 'invalid' ||
+    ssl.status === 'Expirado' ||
+    riskScore < 65 ||
+    isTorExit
+  ) {
     threatVerdict = 'Sospechoso';
   }
 
@@ -1867,7 +2075,8 @@ function calculateTenFactorScore(params: {
 export async function runFullReconScan(
   target: string,
   assetType: AssetType,
-  env: WorkerEnv
+  env: WorkerEnv,
+  previousContext?: { primaryIp?: string; geo?: GeoAsnInfo | null }
 ): Promise<ReconPayload> {
   const analyzedAt = new Date().toISOString();
 
@@ -1891,6 +2100,15 @@ export async function runFullReconScan(
         publicIp = wwwIp;
         dns.a.push(wwwIp);
       }
+    }
+    // Preserve last-known-good public IP on re-scan if DoH transiently timed out
+    if (
+      !publicIp &&
+      previousContext?.primaryIp &&
+      isValidIpv4(previousContext.primaryIp) &&
+      !isPrivateOrReservedIpv4(previousContext.primaryIp)
+    ) {
+      publicIp = previousContext.primaryIp;
     }
     primaryIp = publicIp || '';
   }
@@ -2060,6 +2278,34 @@ export async function runFullReconScan(
     },
   });
 
+  // Preserve last-known-good GeoIP (country, flag, city, org, ASN) on re-scan if fresh lookup transiently failed or returned partial metadata
+  const prevGeo = previousContext?.geo;
+  if (prevGeo && /^[A-Z]{2}$/.test(prevGeo.countryCode)) {
+    const sameIp = !primaryIp || !prevGeo.ip || prevGeo.ip === primaryIp;
+    if (!geo.countryCode || !/^[A-Z]{2}$/.test(geo.countryCode)) {
+      geo.countryCode = prevGeo.countryCode;
+      geo.countryName = prevGeo.countryName || isoCodeToSpanishName(prevGeo.countryCode);
+      geo.flag = prevGeo.flag || countryCodeToFlag(prevGeo.countryCode);
+      if (sameIp) {
+        if (!isRealValue(geo.city) && isRealValue(prevGeo.city)) geo.city = prevGeo.city;
+        if (!isRealValue(geo.region) && isRealValue(prevGeo.region)) geo.region = prevGeo.region;
+        if (!isRealValue(geo.org) && isRealValue(prevGeo.org)) geo.org = prevGeo.org;
+        if (!isRealValue(geo.isp) && isRealValue(prevGeo.isp)) geo.isp = prevGeo.isp;
+        if (!isRealValue(geo.asn) && isRealValue(prevGeo.asn)) geo.asn = prevGeo.asn;
+        if (geo.latitude === null && prevGeo.latitude !== null) geo.latitude = prevGeo.latitude;
+        if (geo.longitude === null && prevGeo.longitude !== null) geo.longitude = prevGeo.longitude;
+      }
+    } else if (sameIp) {
+      if (!isRealValue(geo.city) && isRealValue(prevGeo.city)) geo.city = prevGeo.city;
+      if (!isRealValue(geo.region) && isRealValue(prevGeo.region)) geo.region = prevGeo.region;
+      if (!isRealValue(geo.org) && isRealValue(prevGeo.org)) geo.org = prevGeo.org;
+      if (!isRealValue(geo.isp) && isRealValue(prevGeo.isp)) geo.isp = prevGeo.isp;
+      if (!isRealValue(geo.asn) && isRealValue(prevGeo.asn)) geo.asn = prevGeo.asn;
+      if (geo.latitude === null && prevGeo.latitude !== null) geo.latitude = prevGeo.latitude;
+      if (geo.longitude === null && prevGeo.longitude !== null) geo.longitude = prevGeo.longitude;
+    }
+  }
+
   // Backfill ASN & Organization from authoritative RIPEstat BGP when geo provider lacked ASN metadata
   if (geo.asn === 'N/D' && bgp.asns.length > 0) {
     geo.asn = bgp.asns[0];
@@ -2068,6 +2314,15 @@ export async function runFullReconScan(
     geo.org = bgp.holder;
     if (geo.isp === 'Desconocido' || !geo.isp) {
       geo.isp = bgp.holder;
+    }
+  }
+
+  // Keep IOC country metadata in sync after any geo backfill/preservation
+  for (const ioc of iocs) {
+    if (!ioc.countryCode && geo.countryCode) {
+      ioc.countryCode = geo.countryCode;
+      ioc.countryName = geo.countryName;
+      ioc.flag = geo.flag;
     }
   }
 
@@ -2083,6 +2338,8 @@ export async function runFullReconScan(
     compromisedIps,
     abuseConfidenceScore: externalApis.abuseConfidenceScore,
     vtMaliciousCount: externalApis.vtMaliciousCount,
+    urlhausMaliciousCount: externalApis.urlhausMaliciousCount,
+    extraFlaggedSources: externalApis.extraFlaggedSources,
     isTorExit,
     httpSecurity,
     rdap,

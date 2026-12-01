@@ -839,16 +839,55 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       const ownershipTag: OwnershipTag =
         body?.ownershipTag && VALID_TAGS.includes(body.ownershipTag) ? body.ownershipTag : 'Propio';
 
-      const payload = await runFullReconScan(validated.target, validated.assetType, env);
+      const existing = await env.DB.prepare(
+        'SELECT id, analyst_notes, primary_ip, country_code, country_name, payload_json FROM recon_assets WHERE target = ? LIMIT 1'
+      )
+        .bind(validated.target)
+        .first<{
+          id: string;
+          analyst_notes: string;
+          primary_ip: string;
+          country_code: string;
+          country_name: string;
+          payload_json: string;
+        }>();
+
+      let previousGeo: ReconPayload['geo'] | null = null;
+      if (existing) {
+        try {
+          const prevPayload = JSON.parse(existing.payload_json) as ReconPayload;
+          if (prevPayload?.geo && prevPayload.geo.countryCode) {
+            previousGeo = prevPayload.geo;
+          }
+        } catch {
+          // ignore malformed previous payload
+        }
+        if (!previousGeo && existing.country_code && /^[A-Z]{2}$/i.test(existing.country_code.trim())) {
+          const cc = existing.country_code.trim().toUpperCase();
+          previousGeo = {
+            ip: existing.primary_ip || '',
+            countryCode: cc,
+            countryName: existing.country_name || cc,
+            flag: countryCodeToFlag(cc),
+            city: 'N/D',
+            region: '',
+            isp: 'Desconocido',
+            org: 'Desconocida',
+            asn: 'N/D',
+            latitude: null,
+            longitude: null,
+            source: 'fallback',
+          };
+        }
+      }
+
+      const payload = await runFullReconScan(validated.target, validated.assetType, env, {
+        primaryIp: existing?.primary_ip || undefined,
+        geo: previousGeo,
+      });
       const now = new Date().toISOString();
 
       const takeoverCount = payload.subdomains.filter((s) => s.takeoverRisk).length;
-      const existing = await env.DB.prepare(
-        'SELECT id, analyst_notes FROM recon_assets WHERE target = ? LIMIT 1'
-      )
-        .bind(validated.target)
-        .first<{ id: string; analyst_notes: string }>();
-
       const assetId = existing?.id || generateId();
       const preservedNotes = existing?.analyst_notes || '';
 
