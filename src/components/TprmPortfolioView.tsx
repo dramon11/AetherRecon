@@ -51,6 +51,103 @@ const DEFAULT_QUESTIONS: VendorQuestionnaireItem[] = [
   { id: 'q8', category: 'Seguridad de Correo', question: '¿Aplica políticas SPF estrictas, firma DKIM y DMARC en modo quarantine/reject?', answer: 'Pendiente' },
 ];
 
+const CUSTOM_CATEGORY_VALUE = '__custom__';
+
+const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
+  {
+    group: 'Cloud & Infraestructura',
+    options: [
+      'Cloud Pública / IaaS (AWS, Azure, GCP)',
+      'PaaS / Contenedores & Kubernetes',
+      'CDN / Edge Computing & DNS Gestionado',
+      'Data Center / Colocation & Hosting',
+      'Virtualización & Hiperconvergencia',
+      'Almacenamiento, Backup & DRaaS',
+    ],
+  },
+  {
+    group: 'Ciberseguridad & Identidad',
+    options: [
+      'IAM / SSO / Identidades (Okta, Entra ID)',
+      'SOC Gestionado / MDR / SIEM & SOAR',
+      'EDR / XDR & Seguridad de Endpoints',
+      'WAF / Protección DDoS & Firewall de Red',
+      'Zero Trust / SASE / VPN Corporativa',
+      'PAM / Accesos Privilegiados & KMS',
+      'Seguridad de Correo & Anti-Phishing',
+      'Gestión de Vulnerabilidades / Pentesting',
+      'DLP / Seguridad de Datos & Privacidad',
+      'PKI / Certificados & Firma Electrónica',
+    ],
+  },
+  {
+    group: 'Software Empresarial & SaaS',
+    options: [
+      'Tecnología / SaaS',
+      'ERP & Finanzas (SAP, Oracle, NetSuite)',
+      'CRM & Ventas (Salesforce, HubSpot)',
+      'RRHH, Nómina & Talento (Workday, SAP)',
+      'Colaboración & Correo (M365, Workspace)',
+      'ITSM & Ticketing (ServiceNow, Jira)',
+      'Gestión Documental / ECM & Portales Web',
+      'E-Commerce / Marketplace & Retail Digital',
+      'Marketing Digital / AdTech & Mensajería',
+    ],
+  },
+  {
+    group: 'Datos, Analítica & IA',
+    options: [
+      'Bases de Datos Gestionadas (DBaaS)',
+      'Data Warehouse / BI (Snowflake, Databricks)',
+      'Inteligencia Artificial / LLMs & ML',
+      'Integración de Datos / API Gateway & iPaaS',
+      'Observabilidad / APM & Monitoreo',
+    ],
+  },
+  {
+    group: 'Desarrollo & DevOps',
+    options: [
+      'DevOps / CI-CD & Repositorios de Código',
+      'Desarrollo a Medida / Fábrica de Software',
+      'Testing / QA & Automatización',
+      'Low-Code / No-Code & RPA',
+    ],
+  },
+  {
+    group: 'FinTech, Pagos & Banca',
+    options: [
+      'Pasarela de Pagos & Procesamiento (PCI)',
+      'Core Bancario & Servicios Financieros',
+      'Prevención de Fraude / KYC & Biometría',
+      'Facturación Electrónica & Fiscal',
+    ],
+  },
+  {
+    group: 'Redes, Telecomunicaciones & IoT',
+    options: [
+      'Telecomunicaciones / ISP & Enlaces',
+      'SD-WAN & Conectividad Corporativa',
+      'Telefonía IP / Contact Center (CCaaS)',
+      'IoT / OT / Industria 4.0 & Telemetría',
+    ],
+  },
+  {
+    group: 'Servicios TI & Cadena de Suministro',
+    options: [
+      'MSP / Soporte TI Gestionado',
+      'Consultoría TI / Auditoría & GRC',
+      'Logística, Transporte & Supply Chain',
+      'BPO / Tercerización & Call Center',
+      'Salud Digital / HealthTech',
+      'Legal / Cumplimiento Regulatorio',
+    ],
+  },
+];
+
+const PREDEFINED_VENDOR_CATEGORIES = new Set(
+  VENDOR_CATEGORY_GROUPS.flatMap((g) => g.options)
+);
+
 function residualColorClass(level: VendorRecord['residualRiskLevel']): string {
   switch (level) {
     case 'Crítico':
@@ -80,6 +177,7 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
   const [vName, setVName] = useState('');
   const [vTier, setVTier] = useState<VendorTier>('Tier 1');
   const [vCategory, setVCategory] = useState('Tecnología / SaaS');
+  const [vCustomCategory, setVCustomCategory] = useState('');
   const [vDataClass, setVDataClass] = useState<DataClassification>('Confidencial');
   const [vContactName, setVContactName] = useState('');
   const [vContactEmail, setVContactEmail] = useState('');
@@ -132,6 +230,7 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
     setVName('');
     setVTier('Tier 1');
     setVCategory('Tecnología / SaaS');
+    setVCustomCategory('');
     setVDataClass('Confidencial');
     setVContactName('');
     setVContactEmail('');
@@ -147,7 +246,13 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
     setEditingVendorId(v.id);
     setVName(v.name);
     setVTier(v.tier);
-    setVCategory(v.category);
+    if (PREDEFINED_VENDOR_CATEGORIES.has(v.category)) {
+      setVCategory(v.category);
+      setVCustomCategory('');
+    } else {
+      setVCategory(CUSTOM_CATEGORY_VALUE);
+      setVCustomCategory(v.category || '');
+    }
     setVDataClass(v.dataClassification);
     setVContactName(v.contactName);
     setVContactEmail(v.contactEmail);
@@ -169,10 +274,14 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
     setSavingVendor(true);
     setError(null);
     try {
+      const resolvedCategory =
+        vCategory === CUSTOM_CATEGORY_VALUE
+          ? vCustomCategory.trim() || 'Tecnología / SaaS'
+          : vCategory.trim() || 'Tecnología / SaaS';
       const payload = {
         name: vName.trim(),
         tier: vTier,
-        category: vCategory.trim() || 'Tecnología / SaaS',
+        category: resolvedCategory,
         dataClassification: vDataClass,
         contactName: vContactName.trim(),
         contactEmail: vContactEmail.trim(),
@@ -1014,15 +1123,37 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Categoría
+                    Categoría Tecnológica / Servicio
                   </label>
-                  <input
-                    type="text"
+                  <select
                     value={vCategory}
                     onChange={(e) => setVCategory(e.target.value)}
-                    placeholder="Ej: Pagos, Cloud/IaaS, Logística, SaaS"
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
-                  />
+                  >
+                    {VENDOR_CATEGORY_GROUPS.map((grp) => (
+                      <optgroup key={grp.group} label={grp.group}>
+                        {grp.options.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                    <optgroup label="Personalizada">
+                      <option value={CUSTOM_CATEGORY_VALUE}>Otra tecnología / especificar...</option>
+                    </optgroup>
+                  </select>
+                  {vCategory === CUSTOM_CATEGORY_VALUE && (
+                    <input
+                      type="text"
+                      maxLength={80}
+                      required
+                      value={vCustomCategory}
+                      onChange={(e) => setVCustomCategory(e.target.value)}
+                      placeholder="Especifica la tecnología o categoría del proveedor..."
+                      className="mt-2 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                    />
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
