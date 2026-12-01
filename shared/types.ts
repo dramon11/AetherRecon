@@ -275,6 +275,26 @@ export interface AttackSurfaceDriftEntry {
   alerts: string[];
 }
 
+export interface DarkWebPasswordStats {
+  total: number;
+  tooWeakQty: number;
+  tooWeakPct: number;
+  weakQty: number;
+  weakPct: number;
+  mediumQty: number;
+  mediumPct: number;
+  strongQty: number;
+  strongPct: number;
+}
+
+export interface DarkWebAntivirusStats {
+  total: number;
+  foundPct: number;
+  notFoundPct: number;
+  freePct: number;
+  topList: Array<{ name: string; count: number }>;
+}
+
 export interface DarkWebInfostealerInfo {
   available: boolean;
   source: 'Hudson Rock Cavalier';
@@ -283,8 +303,19 @@ export interface DarkWebInfostealerInfo {
   usersCompromised: number;
   thirdPartyDomains: number;
   totalCorporateServices: number;
+  totalUrls?: number;
   lastStealerDate: string | null;
+  lastEmployeeCompromised?: string | null;
+  lastUserCompromised?: string | null;
   topStealers: string[];
+  stealerFamilies?: Array<{ name: string; count: number }>;
+  employeeUrls?: Array<{ url: string; occurrence: number; type: string }>;
+  userUrls?: Array<{ url: string; occurrence: number; type: string }>;
+  thirdPartyList?: Array<{ domain: string; occurrence: number }>;
+  applications?: string[];
+  employeePasswords?: DarkWebPasswordStats | null;
+  userPasswords?: DarkWebPasswordStats | null;
+  antiviruses?: DarkWebAntivirusStats | null;
   summary: string;
 }
 

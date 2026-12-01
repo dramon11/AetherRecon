@@ -892,6 +892,34 @@ export function computeVendorRiskScores(params: {
 // ====================================================
 // 7. DARK WEB & INFOSTEALERS (HUDSON ROCK CAVALIER)
 // ====================================================
+interface RawPasswordStatBucket {
+  qty?: number;
+  perc?: number;
+}
+interface RawPasswordStats {
+  totalPass?: number;
+  has_stats?: boolean;
+  too_weak?: RawPasswordStatBucket;
+  weak?: RawPasswordStatBucket;
+  medium?: RawPasswordStatBucket;
+  strong?: RawPasswordStatBucket;
+}
+
+function parsePasswordStats(raw?: RawPasswordStats): DarkWebInfostealerInfo['employeePasswords'] {
+  if (!raw || !raw.has_stats || !Number(raw.totalPass ?? 0)) return null;
+  return {
+    total: Number(raw.totalPass ?? 0) || 0,
+    tooWeakQty: Number(raw.too_weak?.qty ?? 0) || 0,
+    tooWeakPct: Number(raw.too_weak?.perc ?? 0) || 0,
+    weakQty: Number(raw.weak?.qty ?? 0) || 0,
+    weakPct: Number(raw.weak?.perc ?? 0) || 0,
+    mediumQty: Number(raw.medium?.qty ?? 0) || 0,
+    mediumPct: Number(raw.medium?.perc ?? 0) || 0,
+    strongQty: Number(raw.strong?.qty ?? 0) || 0,
+    strongPct: Number(raw.strong?.perc ?? 0) || 0,
+  };
+}
+
 export async function fetchDarkWebInfostealers(
   domain: string | null,
   env?: WorkerEnv
@@ -904,8 +932,19 @@ export async function fetchDarkWebInfostealers(
     usersCompromised: 0,
     thirdPartyDomains: 0,
     totalCorporateServices: 0,
+    totalUrls: 0,
     lastStealerDate: null,
+    lastEmployeeCompromised: null,
+    lastUserCompromised: null,
     topStealers: [],
+    stealerFamilies: [],
+    employeeUrls: [],
+    userUrls: [],
+    thirdPartyList: [],
+    applications: [],
+    employeePasswords: null,
+    userPasswords: null,
+    antiviruses: null,
     summary: domain
       ? 'Sin datos de infostealers disponibles en esta consulta.'
       : 'La inteligencia de infostealers por dominio solo aplica a activos tipo dominio.',
@@ -920,21 +959,33 @@ export async function fetchDarkWebInfostealers(
     : `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?domain=${encodeURIComponent(domain)}`;
 
   try {
-    const res = await fetchTimed(url, { headers: { Accept: 'application/json' } }, cfg?.timeoutMs || 6000);
+    const res = await fetchTimed(url, { headers: { Accept: 'application/json' } }, cfg?.timeoutMs || 6500);
     if (!res.ok) return empty;
     const data = (await res.json()) as {
       total?: number;
       employees?: number;
       users?: number;
       third_parties?: number;
+      totalUrls?: number;
       totalCorporateServices?: number;
-      totalUserServices?: number;
-      last_employee_compromised?: string;
-      last_user_compromised?: string;
+      last_employee_compromised?: string | null;
+      last_user_compromised?: string | null;
+      stealerFamilies?: Record<string, number>;
       stealers?: Array<{ stealer_family?: string; date_compromised?: string }>;
       data?: {
-        employees_urls?: unknown[];
-        clients_urls?: unknown[];
+        employees_urls?: Array<{ occurrence?: number; type?: string; url?: string }>;
+        clients_urls?: Array<{ occurrence?: number; type?: string; url?: string }>;
+      };
+      thirdPartyDomains?: Array<{ occurrence?: number; domain?: string }>;
+      applications?: Array<{ keyword?: string } | string>;
+      employeePasswords?: RawPasswordStats;
+      userPasswords?: RawPasswordStats;
+      antiviruses?: {
+        total?: number;
+        found?: number;
+        not_found?: number;
+        free?: number;
+        list?: Array<{ count?: number; name?: string }>;
       };
       message?: string;
     };
@@ -942,25 +993,103 @@ export async function fetchDarkWebInfostealers(
     const employeesCompromised = Number(data.employees ?? 0) || 0;
     const usersCompromised = Number(data.users ?? 0) || 0;
     const thirdPartyDomains = Number(data.third_parties ?? 0) || 0;
-    const totalCorporateServices = Number(data.totalCorporateServices ?? 0) || 0;
-    const stealersArr = Array.isArray(data.stealers) ? data.stealers : [];
-    const stealersCount = Number(data.total ?? 0) || stealersArr.length || employeesCompromised + usersCompromised;
 
-    const familySet = new Set<string>();
-    for (const s of stealersArr) {
-      if (s?.stealer_family && s.stealer_family !== 'Unknown') {
-        familySet.add(String(s.stealer_family));
+    const employeeUrls = (Array.isArray(data.data?.employees_urls) ? data.data!.employees_urls! : [])
+      .filter((u) => typeof u?.url === 'string' && u.url.trim().length > 0)
+      .map((u) => ({
+        url: String(u.url).trim().slice(0, 260),
+        occurrence: Number(u.occurrence ?? 1) || 1,
+        type: String(u.type || 'Employee'),
+      }))
+      .sort((a, b) => b.occurrence - a.occurrence)
+      .slice(0, 30);
+
+    const userUrls = (Array.isArray(data.data?.clients_urls) ? data.data!.clients_urls! : [])
+      .filter((u) => typeof u?.url === 'string' && u.url.trim().length > 0)
+      .map((u) => ({
+        url: String(u.url).trim().slice(0, 260),
+        occurrence: Number(u.occurrence ?? 1) || 1,
+        type: String(u.type || 'User'),
+      }))
+      .sort((a, b) => b.occurrence - a.occurrence)
+      .slice(0, 30);
+
+    const thirdPartyList = (Array.isArray(data.thirdPartyDomains) ? data.thirdPartyDomains : [])
+      .filter((t) => typeof t?.domain === 'string' && t.domain.trim().length > 0)
+      .map((t) => ({
+        domain: String(t.domain).trim().slice(0, 140),
+        occurrence: Number(t.occurrence ?? 1) || 1,
+      }))
+      .sort((a, b) => b.occurrence - a.occurrence)
+      .slice(0, 30);
+
+    const applications = (Array.isArray(data.applications) ? data.applications : [])
+      .map((a) => (typeof a === 'string' ? a : a?.keyword || ''))
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 16);
+
+    const stealerFamilies: Array<{ name: string; count: number }> = [];
+    if (data.stealerFamilies && typeof data.stealerFamilies === 'object') {
+      for (const [name, rawCount] of Object.entries(data.stealerFamilies)) {
+        const keyLower = name.toLowerCase();
+        const count = Number(rawCount ?? 0) || 0;
+        if (keyLower === 'total' || count <= 0) continue;
+        stealerFamilies.push({ name: name.trim(), count });
       }
+      stealerFamilies.sort((a, b) => b.count - a.count);
+    } else if (Array.isArray(data.stealers)) {
+      const counts = new Map<string, number>();
+      for (const s of data.stealers) {
+        if (s?.stealer_family && s.stealer_family !== 'Unknown') {
+          counts.set(s.stealer_family, (counts.get(s.stealer_family) || 0) + 1);
+        }
+      }
+      for (const [name, count] of counts.entries()) {
+        stealerFamilies.push({ name, count });
+      }
+      stealerFamilies.sort((a, b) => b.count - a.count);
     }
+
+    const topStealers = stealerFamilies
+      .filter((f) => f.name.toUpperCase() !== 'UNKNOWN')
+      .slice(0, 6)
+      .map((f) => f.name);
+
+    const totalUrls = Number(data.totalUrls ?? 0) || employeeUrls.length + userUrls.length;
+    const totalCorporateServices =
+      Number(data.totalCorporateServices ?? 0) || employeeUrls.length || totalUrls;
+
+    const stealersCount =
+      Number(data.total ?? 0) ||
+      employeesCompromised + usersCompromised + thirdPartyDomains;
+
+    const lastEmployeeCompromised = data.last_employee_compromised || null;
+    const lastUserCompromised = data.last_user_compromised || null;
     const lastStealerDate =
-      data.last_employee_compromised ||
-      data.last_user_compromised ||
-      stealersArr[0]?.date_compromised ||
+      lastEmployeeCompromised ||
+      lastUserCompromised ||
+      (Array.isArray(data.stealers) ? data.stealers[0]?.date_compromised : null) ||
       null;
 
+    const antiviruses =
+      data.antiviruses && Number(data.antiviruses.total ?? 0) > 0
+        ? {
+            total: Number(data.antiviruses.total ?? 0) || 0,
+            foundPct: Number(data.antiviruses.found ?? 0) || 0,
+            notFoundPct: Number(data.antiviruses.not_found ?? 0) || 0,
+            freePct: Number(data.antiviruses.free ?? 0) || 0,
+            topList: (Array.isArray(data.antiviruses.list) ? data.antiviruses.list : [])
+              .filter((a) => typeof a?.name === 'string' && Number(a?.count ?? 0) > 0)
+              .map((a) => ({ name: String(a.name).trim(), count: Number(a.count ?? 0) }))
+              .sort((a, b) => b.count - a.count)
+              .slice(0, 8),
+          }
+        : null;
+
     const summary =
-      employeesCompromised > 0 || usersCompromised > 0
-        ? `Hudson Rock reporta ${employeesCompromised} empleado(s) y ${usersCompromised} usuario(s) con credenciales expuestas por infostealers en dark web.`
+      employeesCompromised > 0 || usersCompromised > 0 || thirdPartyDomains > 0
+        ? `Hudson Rock reporta ${employeesCompromised} empleado(s), ${usersCompromised} usuario(s) y ${thirdPartyDomains} tercero(s) asociados a infecciones por infostealers en dark web.`
         : 'Sin infecciones de infostealers ni credenciales corporativas comprometidas reportadas en Hudson Rock.';
 
     return {
@@ -971,8 +1100,19 @@ export async function fetchDarkWebInfostealers(
       usersCompromised,
       thirdPartyDomains,
       totalCorporateServices,
+      totalUrls,
       lastStealerDate,
-      topStealers: Array.from(familySet).slice(0, 6),
+      lastEmployeeCompromised,
+      lastUserCompromised,
+      topStealers,
+      stealerFamilies: stealerFamilies.slice(0, 12),
+      employeeUrls,
+      userUrls,
+      thirdPartyList,
+      applications,
+      employeePasswords: parsePasswordStats(data.employeePasswords),
+      userPasswords: parsePasswordStats(data.userPasswords),
+      antiviruses,
       summary,
     };
   } catch {

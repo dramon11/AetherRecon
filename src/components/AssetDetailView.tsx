@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Check,
   FileSpreadsheet,
   FileText,
@@ -27,6 +28,7 @@ import {
   DriftAndSlaTabSection,
   HttpAndRdapSection,
 } from './AssetEnterprisePanels';
+import { DarkWebDetailSection } from './DarkWebDetailSection';
 
 interface AssetDetailViewProps {
   assetId: string;
@@ -423,9 +425,9 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
                       </div>
                       <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
                         <p>
-                          Servicios corporativos:{' '}
+                          URLs / Servicios:{' '}
                           <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
-                            {p.darkWebIntel.totalCorporateServices}
+                            {p.darkWebIntel.totalUrls || p.darkWebIntel.totalCorporateServices}
                           </span>
                           {' · '}
                           Terceros:{' '}
@@ -450,6 +452,23 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
                           </p>
                         )}
                       </div>
+                      {asset.assetType === 'domain' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTab('threats');
+                            setTimeout(() => {
+                              document
+                                .getElementById('darkweb-infostealers-section')
+                                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }, 80);
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer pt-1"
+                        >
+                          Ver desglose (URLs, terceros y stealers)
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </>
                   ) : (
                     <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
@@ -1168,6 +1187,13 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
             vulns={p.shodan.vulns}
             cveIntel={p.cveIntel}
             onSelectCve={onSelectCve}
+          />
+
+          <DarkWebDetailSection
+            darkWebIntel={p.darkWebIntel}
+            assetType={asset.assetType}
+            onRescan={handleRescanClick}
+            rescanning={rescanning}
           />
 
           {/* Compromised IPs & Correlated IOCs */}

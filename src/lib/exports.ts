@@ -1267,8 +1267,16 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
         'Dark Web / Infostealers (Hudson Rock)',
         p?.darkWebIntel?.available
           ? cleanPdfText(
-              `Empleados comprometidos: ${p.darkWebIntel.employeesCompromised}  |  Usuarios: ${p.darkWebIntel.usersCompromised}  |  Servicios corp.: ${p.darkWebIntel.totalCorporateServices}${
+              `Empleados: ${p.darkWebIntel.employeesCompromised}  |  Usuarios: ${p.darkWebIntel.usersCompromised}  |  Terceros: ${p.darkWebIntel.thirdPartyDomains}  |  URLs/Servicios: ${p.darkWebIntel.totalUrls || p.darkWebIntel.totalCorporateServices}${
                 p.darkWebIntel.topStealers.length ? `  |  Stealers: ${p.darkWebIntel.topStealers.slice(0, 4).join(', ')}` : ''
+              }${
+                p.darkWebIntel.thirdPartyList?.length
+                  ? `  |  Top terceros: ${p.darkWebIntel.thirdPartyList.slice(0, 4).map((t) => `${t.domain} (${t.occurrence})`).join(', ')}`
+                  : ''
+              }${
+                p.darkWebIntel.employeeUrls?.length
+                  ? `  |  Portales corp.: ${p.darkWebIntel.employeeUrls.slice(0, 3).map((u) => u.url).join(', ')}`
+                  : ''
               }`
             )
           : cleanPdfText(p?.darkWebIntel?.summary || 'Sin registros de infostealers consultados'),
@@ -1741,8 +1749,40 @@ export async function exportAssetExcel(asset: ReconAssetRecord): Promise<void> {
       {
         value: safeCell(
           p?.darkWebIntel?.available
-            ? `Empleados: ${p.darkWebIntel.employeesCompromised} | Usuarios: ${p.darkWebIntel.usersCompromised} | Servicios: ${p.darkWebIntel.totalCorporateServices}`
+            ? `Empleados: ${p.darkWebIntel.employeesCompromised} | Usuarios: ${p.darkWebIntel.usersCompromised} | Terceros: ${p.darkWebIntel.thirdPartyDomains} | URLs/Servicios: ${p.darkWebIntel.totalUrls || p.darkWebIntel.totalCorporateServices}`
             : p?.darkWebIntel?.summary || 'Sin datos'
+        ),
+      },
+    ],
+    [
+      { value: 'Dark Web - Portales Corporativos' },
+      {
+        value: safeCell(
+          p?.darkWebIntel?.employeeUrls?.length
+            ? p.darkWebIntel.employeeUrls.slice(0, 6).map((u) => `${u.url} (${u.occurrence})`).join(' | ')
+            : 'Sin portales corporativos reportados'
+        ),
+      },
+    ],
+    [
+      { value: 'Dark Web - Dominios de Terceros' },
+      {
+        value: safeCell(
+          p?.darkWebIntel?.thirdPartyList?.length
+            ? p.darkWebIntel.thirdPartyList.slice(0, 8).map((t) => `${t.domain} (${t.occurrence})`).join(' | ')
+            : 'Sin dominios de terceros listados'
+        ),
+      },
+    ],
+    [
+      { value: 'Dark Web - Familias Infostealer' },
+      {
+        value: safeCell(
+          p?.darkWebIntel?.stealerFamilies?.length
+            ? p.darkWebIntel.stealerFamilies.slice(0, 6).map((s) => `${s.name} (${s.count})`).join(', ')
+            : p?.darkWebIntel?.topStealers?.length
+              ? p.darkWebIntel.topStealers.join(', ')
+              : 'Sin familias reportadas'
         ),
       },
     ],
