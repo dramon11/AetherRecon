@@ -57,6 +57,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'Cloud & Infraestructura',
     options: [
+      'Cloud & Infraestructura',
       'Cloud Pública / IaaS (AWS, Azure, GCP)',
       'PaaS / Contenedores & Kubernetes',
       'CDN / Edge Computing & DNS Gestionado',
@@ -68,6 +69,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'Ciberseguridad & Identidad',
     options: [
+      'Ciberseguridad & Identidad',
       'IAM / SSO / Identidades (Okta, Entra ID)',
       'SOC Gestionado / MDR / SIEM & SOAR',
       'EDR / XDR & Seguridad de Endpoints',
@@ -83,6 +85,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'Software Empresarial & SaaS',
     options: [
+      'Software Empresarial & SaaS',
       'Tecnología / SaaS',
       'ERP & Finanzas (SAP, Oracle, NetSuite)',
       'CRM & Ventas (Salesforce, HubSpot)',
@@ -97,6 +100,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'Datos, Analítica & IA',
     options: [
+      'Datos, Analítica & IA',
       'Bases de Datos Gestionadas (DBaaS)',
       'Data Warehouse / BI (Snowflake, Databricks)',
       'Inteligencia Artificial / LLMs & ML',
@@ -107,6 +111,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'Desarrollo & DevOps',
     options: [
+      'Desarrollo & DevOps',
       'DevOps / CI-CD & Repositorios de Código',
       'Desarrollo a Medida / Fábrica de Software',
       'Testing / QA & Automatización',
@@ -116,6 +121,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'FinTech, Pagos & Banca',
     options: [
+      'FinTech, Pagos & Banca',
       'Pasarela de Pagos & Procesamiento (PCI)',
       'Core Bancario & Servicios Financieros',
       'Prevención de Fraude / KYC & Biometría',
@@ -125,6 +131,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'Redes, Telecomunicaciones & IoT',
     options: [
+      'Redes, Telecomunicaciones & IoT',
       'Telecomunicaciones / ISP & Enlaces',
       'SD-WAN & Conectividad Corporativa',
       'Telefonía IP / Contact Center (CCaaS)',
@@ -134,6 +141,7 @@ const VENDOR_CATEGORY_GROUPS: Array<{ group: string; options: string[] }> = [
   {
     group: 'Servicios TI & Cadena de Suministro',
     options: [
+      'Servicios TI & Cadena de Suministro',
       'MSP / Soporte TI Gestionado',
       'Consultoría TI / Auditoría & GRC',
       'Logística, Transporte & Supply Chain',
@@ -1123,7 +1131,7 @@ export const TprmPortfolioView: React.FC<TprmPortfolioViewProps> = ({ assets, on
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Categoría Tecnológica / Servicio
+                    Categoría
                   </label>
                   <select
                     value={vCategory}
