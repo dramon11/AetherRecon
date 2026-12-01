@@ -139,6 +139,17 @@ export const DEFAULT_OSINT_PROVIDERS: DefaultProviderDef[] = [
     timeoutMs: 5500,
     testSample: { cve: 'CVE-2021-44228' },
   },
+  {
+    id: 'nmap_hackertarget',
+    category: 'vuln',
+    name: 'HackerTarget Nmap Scanner',
+    description: 'Escáner alternativo de puertos TCP (Nmap) que distingue estado Abierto, Filtrado y Cerrado.',
+    defaultEndpoint: 'https://api.hackertarget.com/nmap/?q={ip}',
+    placeholders: ['{ip}'],
+    priority: 4,
+    timeoutMs: 8000,
+    testSample: { ip: '1.1.1.1' },
+  },
 
   // Subdominios, Certificados, RDAP y BGP
   {

@@ -722,7 +722,9 @@ export function computeSnapshotDiff(
   } | null,
   current: ReconPayload
 ): SnapshotDiffSummary {
-  const curPorts = current.shodan.ports.map((p) => p.port);
+  const curPorts = current.shodan.ports
+    .filter((p) => !p.state || p.state === 'Abierto')
+    .map((p) => p.port);
   const curCves = current.shodan.vulns;
   const curTakeovers = current.subdomains.filter((s) => s.takeoverRisk).length;
   const alerts: string[] = [];

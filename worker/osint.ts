@@ -12,6 +12,7 @@ import type {
   NetFlowAnalysisResponse,
   NetFlowAnomaly,
   PortExposure,
+  PortState,
   RdapDomainInfo,
   ReconPayload,
   RiskFactorBreakdown,
@@ -298,6 +299,194 @@ async function fetchGeoAsn(ip: string, env?: WorkerEnv): Promise<GeoAsnInfo> {
   return empty;
 }
 
+const HTTP_PROBE_PORTS: Record<number, 'http' | 'https'> = {
+  80: 'http',
+  443: 'https',
+  3000: 'http',
+  3001: 'http',
+  5601: 'http',
+  8000: 'http',
+  8080: 'http',
+  8443: 'https',
+  8888: 'http',
+  9000: 'http',
+  9200: 'http',
+};
+
+const FALLBACK_ACTIVE_PROBE_PORTS = [21, 22, 80, 443, 445, 3306, 3389, 5432, 8080, 8443];
+
+export function isPortActivelyOpen(p: PortExposure): boolean {
+  // Legacy records without `state` default to open; explicit Filtrado/Cerrado are NOT open
+  return !p.state || p.state === 'Abierto';
+}
+
+export function countActiveOpenPorts(ports: PortExposure[]): number {
+  return ports.filter(isPortActivelyOpen).length;
+}
+
+interface ProbeOutcome {
+  state: PortState;
+  source: string;
+  latencyMs: number | null;
+}
+
+async function probeHttpPort(ip: string, port: number, timeoutMs = 2400): Promise<ProbeOutcome | null> {
+  const scheme = HTTP_PROBE_PORTS[port];
+  if (!scheme) return null;
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return null;
+  const started = Date.now();
+  try {
+    const portSuffix = (scheme === 'http' && port === 80) || (scheme === 'https' && port === 443) ? '' : `:${port}`;
+    const res = await fetchWithTimeout(`${scheme}://${ip}${portSuffix}/`, { method: 'HEAD', redirect: 'manual' }, timeoutMs);
+    if (res.status > 0 && res.status < 600) {
+      return { state: 'Abierto', source: 'Sonda HTTP/S en vivo', latencyMs: Date.now() - started };
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { state: 'Filtrado', source: 'Sonda HTTP/S en vivo', latencyMs: null };
+    }
+    return null;
+  }
+}
+
+async function probeTcpPort(ip: string, port: number, timeoutMs = 2100): Promise<ProbeOutcome> {
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip) || port < 1 || port > 65535) {
+    return { state: 'No verificado', source: 'Shodan InternetDB (histórico)', latencyMs: null };
+  }
+  const started = Date.now();
+  try {
+    const net = await import('node:net');
+    if (typeof net.createConnection !== 'function') {
+      return { state: 'No verificado', source: 'Shodan InternetDB (histórico)', latencyMs: null };
+    }
+    return await new Promise<ProbeOutcome>((resolve) => {
+      let settled = false;
+      const done = (outcome: ProbeOutcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+        resolve(outcome);
+      };
+
+      let socket: ReturnType<typeof net.createConnection>;
+      try {
+        socket = net.createConnection({ host: ip, port });
+      } catch {
+        resolve({ state: 'No verificado', source: 'Shodan InternetDB (histórico)', latencyMs: null });
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        done({ state: 'Filtrado', source: 'Sonda TCP en vivo', latencyMs: null });
+      }, timeoutMs);
+
+      socket.once('connect', () => {
+        done({ state: 'Abierto', source: 'Sonda TCP en vivo', latencyMs: Date.now() - started });
+      });
+
+      socket.once('error', (err: NodeJS.ErrnoException) => {
+        const code = String(err?.code || '').toUpperCase();
+        const msg = String(err?.message || '').toLowerCase();
+        // Edge / Cloudflare Workers socket policy restrictions (e.g. port 25 or Cloudflare-owned IPs)
+        if (
+          msg.includes('prohibited') ||
+          msg.includes('not permitted') ||
+          msg.includes('cloudflare') ||
+          msg.includes('proxy') ||
+          msg.includes('cannot connect') ||
+          code === 'EACCES' ||
+          code === 'EPERM'
+        ) {
+          done({ state: 'No verificado', source: 'Shodan InternetDB (histórico)', latencyMs: null });
+          return;
+        }
+        if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || msg.includes('refused')) {
+          done({ state: 'Cerrado', source: 'Sonda TCP en vivo', latencyMs: Date.now() - started });
+          return;
+        }
+        if (code === 'ETIMEDOUT' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH' || msg.includes('timed out')) {
+          done({ state: 'Filtrado', source: 'Sonda TCP en vivo', latencyMs: null });
+          return;
+        }
+        done({ state: 'No verificado', source: 'Shodan InternetDB (histórico)', latencyMs: null });
+      });
+    });
+  } catch {
+    return { state: 'No verificado', source: 'Shodan InternetDB (histórico)', latencyMs: null };
+  }
+}
+
+interface NmapPortEntry {
+  port: number;
+  state: PortState;
+  service: string;
+}
+
+async function fetchHackerTargetNmap(ip: string, env?: WorkerEnv): Promise<Map<number, NmapPortEntry>> {
+  const result = new Map<number, NmapPortEntry>();
+  if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return result;
+
+  const cfg = env ? await getProviderById(env, 'nmap_hackertarget') : null;
+  if (cfg && !cfg.enabled) return result;
+  const url = cfg?.endpointTemplate
+    ? buildProviderUrl(cfg.endpointTemplate, { ip })
+    : `https://api.hackertarget.com/nmap/?q=${encodeURIComponent(ip)}`;
+
+  try {
+    const res = await fetchWithTimeout(url, {}, cfg?.timeoutMs || 7500);
+    if (!res.ok) return result;
+    const text = await res.text();
+    const lower = text.toLowerCase();
+    if (
+      lower.includes('api count exceeded') ||
+      lower.includes('error check your search') ||
+      lower.includes('invalid ip')
+    ) {
+      return result;
+    }
+
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*(\d{1,5})\/tcp\s+(open\|filtered|open|filtered|closed)\s+(\S+)/i.exec(line);
+      if (!m) continue;
+      const port = Number(m[1]);
+      if (!Number.isFinite(port) || port < 1 || port > 65535) continue;
+      const rawState = m[2].toLowerCase();
+      const state: PortState =
+        rawState === 'open'
+          ? 'Abierto'
+          : rawState === 'closed'
+            ? 'Cerrado'
+            : 'Filtrado';
+      result.set(port, { port, state, service: m[3] || `Puerto ${port}` });
+    }
+  } catch {
+    // Optional alternative scanner failed or timed out
+  }
+  return result;
+}
+
+function buildPortNote(port: number, state: PortState, catalogNote: string, discoveredByNmapOnly: boolean): string {
+  if (state === 'Filtrado') {
+    return 'Puerto filtrado por firewall/ACL (no responde a conexiones activas; no penaliza el puntaje).';
+  }
+  if (state === 'Cerrado') {
+    return 'Puerto cerrado (rechaza conexiones activas; registro histórico no penaliza el puntaje).';
+  }
+  if (state === 'No verificado') {
+    return `${catalogNote} (registro histórico Shodan; no verificable directamente desde Edge).`;
+  }
+  if (discoveredByNmapOnly) {
+    return `${catalogNote} (confirmado abierto mediante verificación activa).`;
+  }
+  return catalogNote;
+}
+
 async function fetchShodanInternetDb(ip: string, env?: WorkerEnv): Promise<ShodanInfo> {
   const fallback: ShodanInfo = {
     ip,
@@ -311,43 +500,158 @@ async function fetchShodanInternetDb(ip: string, env?: WorkerEnv): Promise<Shoda
   if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) return fallback;
 
   const cfg = env ? await getProviderById(env, 'shodan_internetdb') : null;
-  if (cfg && !cfg.enabled) return fallback;
+  const shodanEnabled = !cfg || cfg.enabled;
   const url = cfg
     ? buildProviderUrl(cfg.endpointTemplate, { ip })
     : `https://internetdb.shodan.io/${encodeURIComponent(ip)}`;
 
-  try {
-    const res = await fetchWithTimeout(url, {}, cfg?.timeoutMs || 6000);
-    if (!res.ok) return fallback;
-    const data = (await res.json()) as {
-      ports?: number[];
-      hostnames?: string[];
-      tags?: string[];
-      cpes?: string[];
-      vulns?: string[];
-    };
-    const ports: PortExposure[] = (data.ports || []).map((p) => {
-      const info = PORT_CATALOG[p];
-      if (info) return { port: p, ...info };
-      return {
-        port: p,
-        service: `Puerto ${p}`,
-        risk: p < 1024 ? 'Medio' : 'Bajo',
-        note: 'Servicio expuesto detectado vía Shodan InternetDB',
-      };
-    });
-    return {
-      ip,
-      ports,
-      hostnames: data.hostnames || [],
-      tags: data.tags || [],
-      cpes: data.cpes || [],
-      vulns: (data.vulns || []).filter((v) => CVE_REGEX.test(v)),
-      available: true,
-    };
-  } catch {
-    return fallback;
+  // Run passive Shodan InternetDB and alternative Nmap scanner in parallel
+  const [shodanData, nmapMap] = await Promise.all([
+    (async () => {
+      if (!shodanEnabled) return null;
+      try {
+        const res = await fetchWithTimeout(url, {}, cfg?.timeoutMs || 6000);
+        if (!res.ok) return null;
+        return (await res.json()) as {
+          ports?: number[];
+          hostnames?: string[];
+          tags?: string[];
+          cpes?: string[];
+          vulns?: string[];
+        };
+      } catch {
+        return null;
+      }
+    })(),
+    fetchHackerTargetNmap(ip, env),
+  ]);
+
+  const shodanPortSet = new Set<number>(
+    (shodanData?.ports || []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+  );
+
+  // Union of Shodan InternetDB ports + Nmap discovered open/filtered ports
+  const candidatePorts = new Set<number>(shodanPortSet);
+  for (const [port, entry] of nmapMap.entries()) {
+    if (entry.state === 'Abierto' || entry.state === 'Filtrado') {
+      candidatePorts.add(port);
+    }
   }
+
+  // Fallback active discovery when neither Shodan nor Nmap returned any port data
+  let fallbackDiscovered = new Map<number, ProbeOutcome>();
+  if (candidatePorts.size === 0) {
+    const probedFallback = await Promise.all(
+      FALLBACK_ACTIVE_PROBE_PORTS.map(async (port) => {
+        let outcome = await probeTcpPort(ip, port, 1700);
+        if (outcome.state === 'No verificado' && HTTP_PROBE_PORTS[port]) {
+          const httpOutcome = await probeHttpPort(ip, port, 1900);
+          if (httpOutcome) outcome = httpOutcome;
+        }
+        return [port, outcome] as const;
+      })
+    );
+    for (const [port, outcome] of probedFallback) {
+      if (outcome.state === 'Abierto') {
+        candidatePorts.add(port);
+        fallbackDiscovered.set(port, outcome);
+      }
+    }
+  }
+
+  // Actively verify up to 18 discovered ports in parallel to distinguish Abierto vs Filtrado vs Cerrado
+  const portsToProcess = Array.from(candidatePorts).sort((a, b) => a - b);
+  const toProbeNow = portsToProcess.slice(0, 18);
+
+  const probeMap = new Map<number, ProbeOutcome>(fallbackDiscovered);
+  await Promise.all(
+    toProbeNow.map(async (port) => {
+      if (probeMap.has(port)) return;
+      let outcome = await probeTcpPort(ip, port, 2000);
+      if (outcome.state === 'No verificado' && HTTP_PROBE_PORTS[port]) {
+        const httpOutcome = await probeHttpPort(ip, port, 2200);
+        if (httpOutcome) outcome = httpOutcome;
+      }
+      probeMap.set(port, outcome);
+    })
+  );
+
+  const stateOrder: Record<PortState, number> = {
+    Abierto: 0,
+    'No verificado': 1,
+    Filtrado: 2,
+    Cerrado: 3,
+  };
+  const riskOrder: Record<SeverityLevel, number> = {
+    Crítico: 0,
+    Alto: 1,
+    Medio: 2,
+    Bajo: 3,
+    Info: 4,
+  };
+
+  const ports: PortExposure[] = portsToProcess.map((port) => {
+    const nmap = nmapMap.get(port);
+    const live = probeMap.get(port);
+
+    // Reconcile live TCP/HTTP probe + external Nmap + Shodan InternetDB
+    let finalState: PortState = 'No verificado';
+    let verificationSource = 'Shodan InternetDB (histórico)';
+    let latencyMs: number | null = null;
+
+    if (live && live.state === 'Abierto') {
+      finalState = 'Abierto';
+      verificationSource = live.source;
+      latencyMs = live.latencyMs;
+    } else if (live && live.state === 'Cerrado') {
+      finalState = 'Cerrado';
+      verificationSource = live.source;
+      latencyMs = live.latencyMs;
+    } else if (nmap) {
+      finalState = nmap.state;
+      verificationSource = 'Nmap (HackerTarget)';
+    } else if (live && live.state === 'Filtrado') {
+      finalState = 'Filtrado';
+      verificationSource = live.source;
+    } else if (live) {
+      finalState = live.state;
+      verificationSource = live.source;
+    }
+
+    const catalog = PORT_CATALOG[port];
+    const baseService = catalog?.service || (nmap?.service ? nmap.service.toUpperCase() : `Puerto ${port}`);
+    const baseRisk: SeverityLevel = catalog?.risk || (port < 1024 ? 'Medio' : 'Bajo');
+    const effectiveRisk: SeverityLevel =
+      finalState === 'Filtrado' || finalState === 'Cerrado' ? 'Info' : baseRisk;
+    const baseNote = catalog?.note || 'Servicio detectado en escaneo externo';
+
+    return {
+      port,
+      service: baseService,
+      risk: effectiveRisk,
+      note: buildPortNote(port, finalState, baseNote, !shodanPortSet.has(port)),
+      state: finalState,
+      verificationSource,
+      latencyMs,
+    };
+  });
+
+  ports.sort(
+    (a, b) =>
+      stateOrder[a.state || 'Abierto'] - stateOrder[b.state || 'Abierto'] ||
+      riskOrder[a.risk] - riskOrder[b.risk] ||
+      a.port - b.port
+  );
+
+  return {
+    ip,
+    ports,
+    hostnames: shodanData?.hostnames || [],
+    tags: shodanData?.tags || [],
+    cpes: shodanData?.cpes || [],
+    vulns: (shodanData?.vulns || []).filter((v) => CVE_REGEX.test(v)),
+    available: Boolean(shodanData) || nmapMap.size > 0 || ports.length > 0,
+  };
 }
 
 async function fetchDnsAndEmail(domain: string, env?: WorkerEnv): Promise<DnsInfo> {
@@ -1180,18 +1484,55 @@ function calculateTenFactorScore(params: {
   const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
 
   // 1. Exposición de puertos y servicios (weight 13%)
-  const critPorts = shodan.ports.filter((p) => p.risk === 'Crítico');
-  const highPorts = shodan.ports.filter((p) => p.risk === 'Alto');
-  const f1Score = clamp(100 - critPorts.length * 25 - highPorts.length * 12 - Math.max(0, shodan.ports.length - 4) * 4);
-  const f1Findings = shodan.ports.length
-    ? [
-        `${shodan.ports.length} puertos abiertos detectados vía Shodan InternetDB.`,
-        ...(critPorts.length ? [`Puertos críticos expuestos: ${critPorts.map((p) => `${p.port}/${p.service}`).join(', ')}.`] : []),
-      ]
-    : ['Sin puertos expuestos registrados en Shodan InternetDB.'];
-  const f1Recs = critPorts.length
-    ? ['Restringir puertos administrativos y bases de datos mediante firewall/VPN o Zero Trust.']
-    : ['Mantener principio de mínima exposición y revisar reglas perimetrales periódicamente.'];
+  // Solo penalizan puertos confirmados Abiertos (peso completo) y No verificados (peso reducido).
+  // Los puertos Filtrados por firewall o Cerrados NO bajan el puntaje.
+  const openPorts = shodan.ports.filter((p) => !p.state || p.state === 'Abierto');
+  const unverifiedPorts = shodan.ports.filter((p) => p.state === 'No verificado');
+  const filteredOrClosedPorts = shodan.ports.filter((p) => p.state === 'Filtrado' || p.state === 'Cerrado');
+
+  const critOpenPorts = openPorts.filter((p) => p.risk === 'Crítico');
+  const highOpenPorts = openPorts.filter((p) => p.risk === 'Alto');
+  const critUnverifiedPorts = unverifiedPorts.filter((p) => p.risk === 'Crítico');
+  const highUnverifiedPorts = unverifiedPorts.filter((p) => p.risk === 'Alto');
+
+  const f1Score = clamp(
+    100 -
+      critOpenPorts.length * 25 -
+      highOpenPorts.length * 12 -
+      Math.max(0, openPorts.length - 4) * 4 -
+      critUnverifiedPorts.length * 10 -
+      highUnverifiedPorts.length * 5
+  );
+
+  const f1Findings: string[] = [];
+  if (openPorts.length > 0) {
+    f1Findings.push(
+      `${openPorts.length} puerto(s) abierto(s) confirmado(s) en verificación activa${
+        filteredOrClosedPorts.length > 0
+          ? ` y ${filteredOrClosedPorts.length} filtrado(s)/cerrado(s) por firewall (sin penalización).`
+          : '.'
+      }`
+    );
+    if (critOpenPorts.length > 0) {
+      f1Findings.push(
+        `Puertos críticos abiertos expuestos: ${critOpenPorts.map((p) => `${p.port}/${p.service}`).join(', ')}.`
+      );
+    }
+  } else if (filteredOrClosedPorts.length > 0) {
+    f1Findings.push(
+      `Sin puertos abiertos confirmados. ${filteredOrClosedPorts.length} puerto(s) histórico(s) detectado(s) como filtrado(s)/cerrado(s) por firewall (no penalizan el puntaje).`
+    );
+  } else if (unverifiedPorts.length > 0) {
+    f1Findings.push(
+      `${unverifiedPorts.length} puerto(s) histórico(s) en Shodan InternetDB pendientes de verificación activa.`
+    );
+  } else {
+    f1Findings.push('Sin puertos expuestos detectados en verificación activa ni en Shodan InternetDB.');
+  }
+
+  const f1Recs = critOpenPorts.length
+    ? ['Restringir puertos administrativos y bases de datos abiertos mediante firewall/VPN o Zero Trust.']
+    : ['Mantener principio de mínima exposición y validar periódicamente las reglas de filtrado perimetral.'];
 
   // 2. Vulnerabilidades conocidas (CVEs + CISA KEV + EPSS) (weight 14%)
   const cveCount = shodan.vulns.length;
@@ -1246,8 +1587,9 @@ function calculateTenFactorScore(params: {
       f3Recs.push('Implementar TLS válido en todos los endpoints HTTP expuestos.');
     }
   } else {
-    const has443 = shodan.ports.some((p) => p.port === 443 || p.port === 8443);
-    const has80Only = shodan.ports.some((p) => p.port === 80) && !has443;
+    const activePortsForTls = shodan.ports.filter((p) => p.state !== 'Filtrado' && p.state !== 'Cerrado');
+    const has443 = activePortsForTls.some((p) => p.port === 443 || p.port === 8443);
+    const has80Only = activePortsForTls.some((p) => p.port === 80) && !has443;
     f3Score = has80Only ? 60 : 90;
     f3Findings.push(
       has80Only
@@ -1398,14 +1740,34 @@ function calculateTenFactorScore(params: {
       : ['Mantener políticas de contraseñas robustas y autenticación multifactor obligatoria.'];
 
   // 10. Exposición de servicios sensibles o mal configurados (weight 9%)
-  const exposedSensitive = shodan.ports.filter((p) => SENSITIVE_PORTS.has(p.port));
-  const f10Score = clamp(100 - exposedSensitive.length * 28 - (shodan.tags.includes('self-signed') ? 10 : 0));
+  // Solo considera puertos sensibles confirmados Abiertos (peso completo) o No verificados (peso reducido); excluye Filtrados/Cerrados.
+  const exposedSensitiveOpen = shodan.ports.filter(
+    (p) => SENSITIVE_PORTS.has(p.port) && (!p.state || p.state === 'Abierto')
+  );
+  const exposedSensitiveUnverified = shodan.ports.filter(
+    (p) => SENSITIVE_PORTS.has(p.port) && p.state === 'No verificado'
+  );
+  const filteredSensitive = shodan.ports.filter(
+    (p) => SENSITIVE_PORTS.has(p.port) && (p.state === 'Filtrado' || p.state === 'Cerrado')
+  );
+  const f10Score = clamp(
+    100 -
+      exposedSensitiveOpen.length * 28 -
+      exposedSensitiveUnverified.length * 10 -
+      (shodan.tags.includes('self-signed') ? 10 : 0)
+  );
   const f10Findings =
-    exposedSensitive.length > 0
-      ? [`Servicios sensibles expuestos directamente: ${exposedSensitive.map((p) => `${p.service} (${p.port})`).join(', ')}.`]
-      : ['No se detectaron bases de datos, RDP, SMB, Telnet ni paneles críticos expuestos públicamente.'];
+    exposedSensitiveOpen.length > 0
+      ? [
+          `Servicios sensibles abiertos directamente a Internet: ${exposedSensitiveOpen.map((p) => `${p.service} (${p.port})`).join(', ')}.`,
+        ]
+      : filteredSensitive.length > 0
+        ? [
+            `Servicios sensibles protegidos/filtrados por firewall (${filteredSensitive.map((p) => `${p.service}/${p.port}`).join(', ')}): sin exposición activa.`,
+          ]
+        : ['No se detectaron bases de datos, RDP, SMB, Telnet ni paneles críticos abiertos públicamente.'];
   const f10Recs =
-    exposedSensitive.length > 0
+    exposedSensitiveOpen.length > 0
       ? ['Cerrar exposición directa a Internet de servicios sensibles y encapsular acceso detrás de VPN o túnel privado.']
       : ['Conservar segmentación de red y realizar pruebas periódicas de superficie de ataque externa.'];
 

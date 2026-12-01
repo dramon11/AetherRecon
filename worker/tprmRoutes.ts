@@ -88,7 +88,9 @@ export async function recordAssetSnapshot(
     }>();
 
   const diff = computeSnapshotDiff(prev, payload);
-  const openPorts = payload.shodan.ports.map((p) => p.port);
+  const openPorts = payload.shodan.ports
+    .filter((p) => !p.state || p.state === 'Abierto')
+    .map((p) => p.port);
   const cves = payload.shodan.vulns;
   const takeoverCount = payload.subdomains.filter((s) => s.takeoverRisk).length;
 
@@ -726,8 +728,10 @@ export async function handleEnterpriseRoutes(
       });
     }
 
-    // 4. Critical Ports Exposed (14-day SLA)
-    const critPorts = payload.shodan.ports.filter((p) => p.risk === 'Crítico');
+    // 4. Critical Ports Exposed (14-day SLA — only actively open ports, not filtered/closed)
+    const critPorts = payload.shodan.ports.filter(
+      (p) => p.risk === 'Crítico' && (!p.state || p.state === 'Abierto')
+    );
     if (critPorts.length > 0) {
       candidates.push({
         title: `Restringir puertos críticos expuestos (${critPorts.map((p) => p.port).join(', ')})`,

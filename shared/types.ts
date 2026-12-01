@@ -40,11 +40,16 @@ export interface GeoAsnInfo {
   source: 'geojs.io' | 'ipwho.is' | 'ipinfo.io' | 'ripestat' | 'fallback';
 }
 
+export type PortState = 'Abierto' | 'Filtrado' | 'Cerrado' | 'No verificado';
+
 export interface PortExposure {
   port: number;
   service: string;
   risk: SeverityLevel;
   note: string;
+  state?: PortState;
+  verificationSource?: string;
+  latencyMs?: number | null;
 }
 
 export interface ShodanInfo {

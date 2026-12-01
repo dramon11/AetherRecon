@@ -298,13 +298,15 @@ function buildPriorityRoadmap(asset: ReconAssetRecord, p?: ReconPayload): Priori
     });
   }
 
-  const critPorts = (p?.shodan?.ports || []).filter((pt) => pt.risk === 'Crítico' || pt.risk === 'Alto');
+  const critPorts = (p?.shodan?.ports || []).filter(
+    (pt) => (!pt.state || pt.state === 'Abierto') && (pt.risk === 'Crítico' || pt.risk === 'Alto')
+  );
   if (critPorts.length > 0) {
     actions.push({
       priority: 'Alta',
       sla: '7 días',
       domain: 'Exposición de Red',
-      finding: `${critPorts.length} puerto(s) administrativo(s) o sensible(s) expuesto(s) a Internet (${critPorts.slice(0, 5).map((pt) => `${pt.port}/${pt.service}`).join(', ')}).`,
+      finding: `${critPorts.length} puerto(s) administrativo(s) o sensible(s) abiertos confirmados (${critPorts.slice(0, 5).map((pt) => `${pt.port}/${pt.service}`).join(', ')}).`,
       action: 'Restringir el acceso mediante firewall/Zero Trust/VPN y deshabilitar servicios innecesarios en el perímetro público.',
     });
   }
@@ -372,13 +374,18 @@ function buildPriorityRoadmap(asset: ReconAssetRecord, p?: ReconPayload): Priori
 
 function buildExecutiveNarrative(asset: ReconAssetRecord, p?: ReconPayload): [string, string] {
   const kevCount = (p?.cveIntel || []).filter((c) => c.inCisaKev).length;
-  const critPortsCount = (p?.shodan?.ports || []).filter((pt) => pt.risk === 'Crítico' || pt.risk === 'Alto').length;
+  const critPortsCount = (p?.shodan?.ports || []).filter(
+    (pt) => (!pt.state || pt.state === 'Abierto') && (pt.risk === 'Crítico' || pt.risk === 'Alto')
+  ).length;
+  const filteredPortsCount = (p?.shodan?.ports || []).filter(
+    (pt) => pt.state === 'Filtrado' || pt.state === 'Cerrado'
+  ).length;
   const countryFull = cleanPdfText(
     `${asset.countryName}${asset.countryCode ? ` (${asset.countryCode})` : ''}`
   );
 
   const para1 = cleanPdfText(
-    `La evaluación pasiva de superficie de ataque externa (EASM) y riesgo de terceros (TPRM) ejecutada sobre el activo "${asset.target}" (${asset.assetType.toUpperCase()}, clasificación ${asset.ownershipTag}, ubicado en ${countryFull}) arrojó una calificación consolidada de ${asset.riskScore}/100 (Grado ${asset.riskGrade} - ${postureLabel(asset.riskScore)}) y un veredicto de amenazas "${asset.threatVerdict}". Se identificaron ${asset.openPortsCount} puerto(s) expuesto(s) (${critPortsCount} de riesgo alto/crítico), ${asset.cveCount} vulnerabilidad(es) conocida(s)${kevCount > 0 ? ` — incluyendo ${kevCount} en el catálogo CISA KEV de explotación activa` : ''}, ${asset.subdomainCount} subdominio(s)/hostname(s) y ${asset.iocCount} indicador(es) correlacionado(s) en fuentes de inteligencia.`
+    `La evaluación de superficie de ataque externa (EASM) y riesgo de terceros (TPRM) ejecutada sobre el activo "${asset.target}" (${asset.assetType.toUpperCase()}, clasificación ${asset.ownershipTag}, ubicado en ${countryFull}) arrojó una calificación consolidada de ${asset.riskScore}/100 (Grado ${asset.riskGrade} - ${postureLabel(asset.riskScore)}) y un veredicto de amenazas "${asset.threatVerdict}". Se identificaron ${asset.openPortsCount} puerto(s) abierto(s) confirmado(s) (${critPortsCount} de riesgo alto/crítico${filteredPortsCount > 0 ? `; ${filteredPortsCount} filtrado(s)/cerrado(s) por firewall sin penalización` : ''}), ${asset.cveCount} vulnerabilidad(es) conocida(s)${kevCount > 0 ? ` — incluyendo ${kevCount} en el catálogo CISA KEV de explotación activa` : ''}, ${asset.subdomainCount} subdominio(s)/hostname(s) y ${asset.iocCount} indicador(es) correlacionado(s) en fuentes de inteligencia.`
   );
 
   let recommendation =
@@ -1040,19 +1047,22 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
     contentW
   );
 
-  // 4.1 Open Ports
-  y = drawSubHeading(doc, '4.1 Puertos Abiertos y Servicios Expuestos (Shodan InternetDB)', y, marginL);
+  // 4.1 Open & Filtered Ports (Shodan + Active TCP/Nmap Verification)
+  y = drawSubHeading(doc, '4.1 Puertos y Servicios (Shodan InternetDB + Verificación Activa TCP/Nmap)', y, marginL);
   autoTable(doc, {
     startY: y,
-    head: [['Puerto', 'Servicio', 'Riesgo', 'Observación Técnica']],
+    head: [['Puerto', 'Servicio', 'Estado', 'Riesgo', 'Verificación y Observación Técnica']],
     body: p?.shodan?.ports?.length
       ? p.shodan.ports.map((port) => [
           String(port.port),
           cleanPdfText(port.service),
+          cleanPdfText(port.state || 'Abierto'),
           cleanPdfText(port.risk),
-          cleanPdfText(port.note),
+          cleanPdfText(
+            `${port.note}${port.verificationSource ? ` [${port.verificationSource}${port.latencyMs ? ` · ${port.latencyMs}ms` : ''}]` : ''}`
+          ),
         ])
-      : [['-', 'Sin puertos abiertos reportados', 'Info', 'Sin exposición registrada en Shodan InternetDB']],
+      : [['-', 'Sin puertos expuestos reportados', '-', 'Info', 'Sin exposición activa detectada en verificación TCP/Nmap ni Shodan']],
     theme: 'plain',
     headStyles: {
       fillColor: PALETTE.slateInk,
@@ -1062,21 +1072,29 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
       cellPadding: 2.5,
     },
     bodyStyles: {
-      fontSize: 7.6,
+      fontSize: 7.4,
       textColor: PALETTE.graphite,
-      cellPadding: 2.4,
+      cellPadding: 2.3,
       lineColor: PALETTE.hairline,
       lineWidth: { bottom: 0.2 },
     },
     alternateRowStyles: { fillColor: PALETTE.iceSurface },
     columnStyles: {
-      0: { cellWidth: 18, fontStyle: 'bold', halign: 'center', textColor: PALETTE.slateInk },
-      1: { cellWidth: 32, fontStyle: 'bold', textColor: PALETTE.slateInk },
+      0: { cellWidth: 16, fontStyle: 'bold', halign: 'center', textColor: PALETTE.slateInk },
+      1: { cellWidth: 26, fontStyle: 'bold', textColor: PALETTE.slateInk },
       2: { cellWidth: 22, fontStyle: 'bold', halign: 'center' },
-      3: { cellWidth: 'auto' },
+      3: { cellWidth: 18, fontStyle: 'bold', halign: 'center' },
+      4: { cellWidth: 'auto' },
     },
     didParseCell: (data) => {
       if (data.section === 'body' && data.column.index === 2) {
+        const st = String(data.cell.raw);
+        if (st === 'Abierto') data.cell.styles.textColor = PALETTE.crimson;
+        else if (st === 'Filtrado') data.cell.styles.textColor = PALETTE.sapphire;
+        else if (st === 'Cerrado') data.cell.styles.textColor = PALETTE.emerald;
+        else data.cell.styles.textColor = PALETTE.amber;
+      }
+      if (data.section === 'body' && data.column.index === 3) {
         data.cell.styles.textColor = severityColorRgb(String(data.cell.raw));
       }
     },
@@ -1654,16 +1672,19 @@ export async function exportAssetExcel(asset: ReconAssetRecord): Promise<void> {
 
   // Sheet 2: Puertos
   const puertosSheet: ExcelRow[] = [
-    headerRow(['Puerto', 'Servicio', 'Nivel de Riesgo', 'Nota', 'IP']),
+    headerRow(['Puerto', 'Servicio', 'Estado', 'Nivel de Riesgo', 'Fuente Verificacion', 'Latencia (ms)', 'Nota', 'IP']),
     ...(p?.shodan?.ports?.length
       ? p.shodan.ports.map((pt) => [
           { value: pt.port },
           { value: safeCell(pt.service) },
+          { value: safeCell(pt.state || 'Abierto') },
           { value: safeCell(pt.risk) },
+          { value: safeCell(pt.verificationSource || 'Shodan InternetDB') },
+          { value: pt.latencyMs ?? '' },
           { value: safeCell(pt.note) },
           { value: safeCell(asset.primaryIp) },
         ])
-      : [[{ value: 'Sin puertos detectados' }, { value: '' }, { value: '' }, { value: '' }, { value: safeCell(asset.primaryIp) }]]),
+      : [[{ value: 'Sin puertos detectados' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: safeCell(asset.primaryIp) }]]),
   ];
 
   // Sheet 3: Subdominios

@@ -294,9 +294,22 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
             <div className="pt-3 flex flex-wrap gap-6 text-xs">
               <div>
                 <span className="text-slate-500 dark:text-slate-400">Puertos abiertos</span>
-                <p className="font-mono text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                  {p.shodan.ports.length}
-                </p>
+                {(() => {
+                  const activeOpen = p.shodan.ports.filter((pt) => !pt.state || pt.state === 'Abierto').length;
+                  const filteredCnt = p.shodan.ports.filter(
+                    (pt) => pt.state === 'Filtrado' || pt.state === 'Cerrado'
+                  ).length;
+                  return (
+                    <p className="font-mono text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {activeOpen}
+                      {filteredCnt > 0 && (
+                        <span className="ml-1.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                          ({filteredCnt} filtr.)
+                        </span>
+                      )}
+                    </p>
+                  );
+                })()}
               </div>
               <div>
                 <span className="text-slate-500 dark:text-slate-400">CVEs públicos</span>
@@ -488,15 +501,30 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
       {activeTab === 'network' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Shodan InternetDB Ports */}
+            {/* Shodan InternetDB + Active TCP/Nmap Verified Ports */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
               <div className="border-b border-slate-200 dark:border-slate-800 px-6 py-4">
-                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Puertos Abiertos y Servicios (Shodan InternetDB)
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Puertos y Servicios (Shodan + Verificación TCP/Nmap)
+                  </h2>
+                  {p.shodan.ports.length > 0 && (
+                    <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums">
+                      <span className="font-semibold text-rose-600 dark:text-rose-400">
+                        {p.shodan.ports.filter((pt) => !pt.state || pt.state === 'Abierto').length} Abiertos
+                      </span>
+                      <span className="font-semibold text-sky-600 dark:text-sky-400">
+                        {p.shodan.ports.filter((pt) => pt.state === 'Filtrado').length} Filtrados
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {p.shodan.ports.filter((pt) => pt.state === 'Cerrado').length} Cerrados
+                      </span>
+                    </div>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   IP consultada: <span className="font-mono">{p.primaryIp || 'N/D'}</span> · Tags:{' '}
-                  {p.shodan.tags.length ? p.shodan.tags.join(', ') : 'Ninguno'}
+                  {p.shodan.tags.length ? p.shodan.tags.join(', ') : 'Ninguno'} · Los puertos filtrados/cerrados por firewall no penalizan el puntaje.
                 </p>
               </div>
               <div className="overflow-x-auto">
@@ -505,28 +533,64 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
                       <th className="px-4 py-2.5">Puerto</th>
                       <th className="px-4 py-2.5">Servicio</th>
+                      <th className="px-4 py-2.5">Estado</th>
                       <th className="px-4 py-2.5">Riesgo</th>
-                      <th className="px-4 py-2.5">Detalle</th>
+                      <th className="px-4 py-2.5">Verificación &amp; Detalle</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                     {p.shodan.ports.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                          Sin puertos expuestos registrados en Shodan InternetDB.
+                        <td colSpan={5} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
+                          Sin puertos expuestos detectados en Shodan InternetDB ni en verificación activa TCP/Nmap.
                         </td>
                       </tr>
                     ) : (
-                      p.shodan.ports.map((pt) => (
-                        <tr key={pt.port}>
-                          <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                            {pt.port}
-                          </td>
-                          <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">{pt.service}</td>
-                          <td className={`px-4 py-2.5 ${severityTextClass(pt.risk)}`}>{pt.risk}</td>
-                          <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{pt.note}</td>
-                        </tr>
-                      ))
+                      p.shodan.ports.map((pt) => {
+                        const portState = pt.state || 'Abierto';
+                        const stateClass =
+                          portState === 'Abierto'
+                            ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                            : portState === 'Filtrado'
+                              ? 'text-sky-600 dark:text-sky-400 font-semibold'
+                              : portState === 'Cerrado'
+                                ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                : 'text-amber-600 dark:text-amber-400 font-medium';
+                        return (
+                          <tr
+                            key={pt.port}
+                            className={
+                              portState === 'Filtrado' || portState === 'Cerrado'
+                                ? 'opacity-80 bg-slate-50/40 dark:bg-slate-900/25'
+                                : ''
+                            }
+                          >
+                            <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                              {pt.port}
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">{pt.service}</td>
+                            <td className={`px-4 py-2.5 whitespace-nowrap ${stateClass}`}>
+                              {portState}
+                              {pt.latencyMs ? (
+                                <span className="ml-1 font-mono text-[10px] font-normal text-slate-400">
+                                  ({pt.latencyMs}ms)
+                                </span>
+                              ) : null}
+                            </td>
+                            <td className={`px-4 py-2.5 whitespace-nowrap ${severityTextClass(pt.risk)}`}>
+                              {pt.risk}
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                              <p>{pt.note}</p>
+                              {pt.verificationSource && (
+                                <p className="text-[11px] font-mono text-slate-400 dark:text-slate-500 mt-0.5">
+                                  Fuente: {pt.verificationSource}
+                                </p>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

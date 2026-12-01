@@ -20,7 +20,7 @@ import {
   validateEmail,
   validateUsername,
 } from './validation.ts';
-import { analyzeNetFlowData, lookupCveDetails, runFullReconScan } from './osint.ts';
+import { analyzeNetFlowData, countActiveOpenPorts, lookupCveDetails, runFullReconScan } from './osint.ts';
 import { getThreatsOverview, syncAllThreatFeeds } from './threatFeeds.ts';
 import { handleEnterpriseRoutes, recordAssetSnapshot } from './tprmRoutes.ts';
 import { handleAdminProviderRoutes } from './providerConfig.ts';
@@ -851,6 +851,8 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       const assetId = existing?.id || generateId();
       const preservedNotes = existing?.analyst_notes || '';
 
+      const openPortsCount = countActiveOpenPorts(payload.shodan.ports);
+
       if (existing) {
         await env.DB.prepare(
           `UPDATE recon_assets SET
@@ -870,7 +872,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
             payload.geo.countryCode,
             payload.geo.countryName,
             payload.primaryIp,
-            payload.shodan.ports.length,
+            openPortsCount,
             payload.shodan.vulns.length,
             payload.subdomains.length,
             takeoverCount,
@@ -902,7 +904,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
             payload.geo.countryCode,
             payload.geo.countryName,
             payload.primaryIp,
-            payload.shodan.ports.length,
+            openPortsCount,
             payload.shodan.vulns.length,
             payload.subdomains.length,
             takeoverCount,
@@ -930,7 +932,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         countryName: payload.geo.countryName,
         flag: payload.geo.flag,
         primaryIp: payload.primaryIp,
-        openPortsCount: payload.shodan.ports.length,
+        openPortsCount,
         cveCount: payload.shodan.vulns.length,
         subdomainCount: payload.subdomains.length,
         takeoverRiskCount: takeoverCount,
