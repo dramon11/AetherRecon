@@ -152,7 +152,7 @@ export const ThreatsNetFlowView: React.FC<ThreatsNetFlowViewProps> = ({
             Amenazas, Threat Feeds &amp; NetFlow Analyzer
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Sincronización de 7 fuentes abiertas de inteligencia de amenazas, IPs comprometidas activas y detección de anomalías en flujos NetFlow/IPFIX.
+            Sincronización de 8 fuentes abiertas de inteligencia de amenazas (incluyendo OpenPhish), IPs comprometidas activas y detección de anomalías en flujos NetFlow/IPFIX.
           </p>
         </div>
 
@@ -195,7 +195,7 @@ export const ThreatsNetFlowView: React.FC<ThreatsNetFlowViewProps> = ({
             <div className="flex flex-col items-center justify-center py-16">
               <Loader2 className="h-7 w-7 animate-spin text-sky-500" />
               <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
-                Sincronizando caché de los 7 feeds de inteligencia de amenazas...
+                Sincronizando caché de los 8 feeds de inteligencia de amenazas...
               </p>
             </div>
           ) : overview ? (
@@ -205,7 +205,7 @@ export const ThreatsNetFlowView: React.FC<ThreatsNetFlowViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-6 py-4">
                   <div>
                     <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                      Estado de Feeds Abiertos de Inteligencia (7 Feeds + URLhaus)
+                      Estado de Feeds Abiertos de Inteligencia (8 Feeds + URLhaus)
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       Última sincronización:{' '}

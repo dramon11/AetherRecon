@@ -1,7 +1,9 @@
 import type {
+  AdvancedNetworkSignals,
   AssetType,
   ComplianceControlMapping,
   CveRiskEnrichment,
+  DarkWebInfostealerInfo,
   DataClassification,
   HttpHeaderCheck,
   HttpSecurityAudit,
@@ -11,6 +13,7 @@ import type {
   RiskGrade,
   VendorQuestionnaireItem,
   VendorTier,
+  WebObservatoryInfo,
 } from '../shared/types.ts';
 import type { WorkerEnv } from './types.ts';
 import { buildProviderUrl, getProviderById } from './providerConfig.ts';
@@ -884,4 +887,256 @@ export function computeVendorRiskScores(params: {
           : 'Bajo';
 
   return { inherentRiskScore, residualRiskScore, residualRiskLevel };
+}
+
+// ====================================================
+// 7. DARK WEB & INFOSTEALERS (HUDSON ROCK CAVALIER)
+// ====================================================
+export async function fetchDarkWebInfostealers(
+  domain: string | null,
+  env?: WorkerEnv
+): Promise<DarkWebInfostealerInfo> {
+  const empty: DarkWebInfostealerInfo = {
+    available: false,
+    source: 'Hudson Rock Cavalier',
+    stealersCount: 0,
+    employeesCompromised: 0,
+    usersCompromised: 0,
+    thirdPartyDomains: 0,
+    totalCorporateServices: 0,
+    lastStealerDate: null,
+    topStealers: [],
+    summary: domain
+      ? 'Sin datos de infostealers disponibles en esta consulta.'
+      : 'La inteligencia de infostealers por dominio solo aplica a activos tipo dominio.',
+  };
+  if (!domain) return empty;
+
+  const cfg = env ? await getProviderById(env, 'darkweb_hudsonrock') : null;
+  if (cfg && !cfg.enabled) return empty;
+
+  const url = cfg?.endpointTemplate
+    ? buildProviderUrl(cfg.endpointTemplate, { domain })
+    : `https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?domain=${encodeURIComponent(domain)}`;
+
+  try {
+    const res = await fetchTimed(url, { headers: { Accept: 'application/json' } }, cfg?.timeoutMs || 6000);
+    if (!res.ok) return empty;
+    const data = (await res.json()) as {
+      total?: number;
+      employees?: number;
+      users?: number;
+      third_parties?: number;
+      totalCorporateServices?: number;
+      totalUserServices?: number;
+      last_employee_compromised?: string;
+      last_user_compromised?: string;
+      stealers?: Array<{ stealer_family?: string; date_compromised?: string }>;
+      data?: {
+        employees_urls?: unknown[];
+        clients_urls?: unknown[];
+      };
+      message?: string;
+    };
+
+    const employeesCompromised = Number(data.employees ?? 0) || 0;
+    const usersCompromised = Number(data.users ?? 0) || 0;
+    const thirdPartyDomains = Number(data.third_parties ?? 0) || 0;
+    const totalCorporateServices = Number(data.totalCorporateServices ?? 0) || 0;
+    const stealersArr = Array.isArray(data.stealers) ? data.stealers : [];
+    const stealersCount = Number(data.total ?? 0) || stealersArr.length || employeesCompromised + usersCompromised;
+
+    const familySet = new Set<string>();
+    for (const s of stealersArr) {
+      if (s?.stealer_family && s.stealer_family !== 'Unknown') {
+        familySet.add(String(s.stealer_family));
+      }
+    }
+    const lastStealerDate =
+      data.last_employee_compromised ||
+      data.last_user_compromised ||
+      stealersArr[0]?.date_compromised ||
+      null;
+
+    const summary =
+      employeesCompromised > 0 || usersCompromised > 0
+        ? `Hudson Rock reporta ${employeesCompromised} empleado(s) y ${usersCompromised} usuario(s) con credenciales expuestas por infostealers en dark web.`
+        : 'Sin infecciones de infostealers ni credenciales corporativas comprometidas reportadas en Hudson Rock.';
+
+    return {
+      available: true,
+      source: 'Hudson Rock Cavalier',
+      stealersCount,
+      employeesCompromised,
+      usersCompromised,
+      thirdPartyDomains,
+      totalCorporateServices,
+      lastStealerDate,
+      topStealers: Array.from(familySet).slice(0, 6),
+      summary,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+// ====================================================
+// 8. MOZILLA MDN HTTP OBSERVATORY v2 & HSTS PRELOAD
+// ====================================================
+export async function fetchWebObservatoryAndPreload(
+  domain: string | null,
+  env?: WorkerEnv
+): Promise<WebObservatoryInfo> {
+  const result: WebObservatoryInfo = {
+    observatoryAvailable: false,
+    grade: null,
+    score: null,
+    testsPassed: 0,
+    testsFailed: 0,
+    testsQuantity: 0,
+    detailsUrl: null,
+    hstsPreloadStatus: 'unavailable',
+  };
+  if (!domain) return result;
+
+  const [obsCfg, hstsCfg] = env
+    ? await Promise.all([getProviderById(env, 'web_observatory'), getProviderById(env, 'hsts_preload')])
+    : [null, null];
+
+  await Promise.all([
+    // Mozilla MDN HTTP Observatory v2 (POST)
+    (async () => {
+      if (obsCfg && !obsCfg.enabled) return;
+      const url = obsCfg?.endpointTemplate
+        ? buildProviderUrl(obsCfg.endpointTemplate, { domain })
+        : `https://observatory-api.mdn.mozilla.net/api/v2/scan?host=${encodeURIComponent(domain)}`;
+      try {
+        const res = await fetchTimed(
+          url,
+          { method: 'POST', headers: { Accept: 'application/json' } },
+          obsCfg?.timeoutMs || 7500
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          grade?: string;
+          score?: number;
+          tests_passed?: number;
+          tests_failed?: number;
+          tests_quantity?: number;
+          details_url?: string;
+        };
+        if (typeof json.score === 'number' && json.grade) {
+          result.observatoryAvailable = true;
+          result.grade = String(json.grade);
+          result.score = Math.max(0, Math.min(100, Math.round(json.score)));
+          result.testsPassed = Number(json.tests_passed ?? 0);
+          result.testsFailed = Number(json.tests_failed ?? 0);
+          result.testsQuantity = Number(json.tests_quantity ?? result.testsPassed + result.testsFailed);
+          result.detailsUrl = json.details_url || `https://developer.mozilla.org/en-US/observatory/analyze?host=${encodeURIComponent(domain)}`;
+        }
+      } catch {
+        // Optional signal
+      }
+    })(),
+
+    // HSTS Preload List API v2
+    (async () => {
+      if (hstsCfg && !hstsCfg.enabled) return;
+      const url = hstsCfg?.endpointTemplate
+        ? buildProviderUrl(hstsCfg.endpointTemplate, { domain })
+        : `https://hstspreload.org/api/v2/status?domain=${encodeURIComponent(domain)}`;
+      try {
+        const res = await fetchTimed(url, { headers: { Accept: 'application/json' } }, hstsCfg?.timeoutMs || 5000);
+        if (!res.ok) return;
+        const json = (await res.json()) as { status?: string };
+        const st = (json.status || '').toLowerCase();
+        if (st === 'preloaded') result.hstsPreloadStatus = 'preloaded';
+        else if (st === 'pending') result.hstsPreloadStatus = 'pending';
+        else result.hstsPreloadStatus = 'unknown';
+      } catch {
+        // Optional signal
+      }
+    })(),
+  ]);
+
+  return result;
+}
+
+// ====================================================
+// 9. RIPESTAT RPKI VALIDATION & MTA-STS / BIMI SIGNALS
+// ====================================================
+export async function fetchRpkiAndAdvancedSignals(params: {
+  domain: string | null;
+  bgpPrefix: string | null;
+  bgpAsns: string[];
+  env?: WorkerEnv;
+  queryDohTxt: (name: string) => Promise<string[]>;
+}): Promise<AdvancedNetworkSignals> {
+  const { domain, bgpPrefix, bgpAsns, env, queryDohTxt } = params;
+  const primaryAsn = bgpAsns[0]?.replace(/^AS/i, '') || null;
+
+  const signals: AdvancedNetworkSignals = {
+    rpkiStatus: 'unavailable',
+    rpkiPrefix: bgpPrefix,
+    rpkiAsn: primaryAsn ? `AS${primaryAsn}` : null,
+    mtaStsPresent: false,
+    mtaStsRecord: null,
+    bimiPresent: false,
+    bimiRecord: null,
+  };
+
+  await Promise.all([
+    // RIPEstat RPKI Validation (BGP Origin Validation / ROA)
+    (async () => {
+      if (!bgpPrefix || !primaryAsn) return;
+      const cfg = env ? await getProviderById(env, 'rpki_ripestat') : null;
+      if (cfg && !cfg.enabled) return;
+      const url = cfg?.endpointTemplate
+        ? buildProviderUrl(cfg.endpointTemplate, { asn: primaryAsn, prefix: bgpPrefix })
+        : `https://stat.ripe.net/data/rpki-validation/data.json?resource=${encodeURIComponent(primaryAsn)}&prefix=${encodeURIComponent(bgpPrefix)}`;
+      try {
+        const res = await fetchTimed(url, { headers: { Accept: 'application/json' } }, cfg?.timeoutMs || 5500);
+        if (!res.ok) return;
+        const json = (await res.json()) as { data?: { status?: string } };
+        const st = (json.data?.status || '').toLowerCase();
+        if (st === 'valid') signals.rpkiStatus = 'valid';
+        else if (st.startsWith('invalid')) signals.rpkiStatus = 'invalid';
+        else if (st === 'unknown') signals.rpkiStatus = 'unknown';
+      } catch {
+        // Optional signal
+      }
+    })(),
+
+    // MTA-STS (_mta-sts.<domain> TXT)
+    (async () => {
+      if (!domain) return;
+      try {
+        const records = await queryDohTxt(`_mta-sts.${domain}`);
+        const found = records.find((r) => r.toLowerCase().includes('v=stsv1')) || null;
+        if (found) {
+          signals.mtaStsPresent = true;
+          signals.mtaStsRecord = found;
+        }
+      } catch {
+        // ignore
+      }
+    })(),
+
+    // BIMI (default._bimi.<domain> TXT)
+    (async () => {
+      if (!domain) return;
+      try {
+        const records = await queryDohTxt(`default._bimi.${domain}`);
+        const found = records.find((r) => r.toLowerCase().includes('v=bimi1')) || null;
+        if (found) {
+          signals.bimiPresent = true;
+          signals.bimiRecord = found;
+        }
+      } catch {
+        // ignore
+      }
+    })(),
+  ]);
+
+  return signals;
 }

@@ -373,7 +373,226 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
 
       {/* TAB 1: SCORING (10) + NOTES */}
       {activeTab === 'scoring' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="space-y-6">
+          {(p.darkWebIntel || p.webObservatory || p.advancedSignals) && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
+              <div className="border-b border-slate-200 dark:border-slate-800 px-6 py-4">
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Telemetría Avanzada (Dark Web, Observatory, RPKI &amp; Correo)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Señales adicionales integradas al puntaje de 10 factores: infostealers corporativos, auditoría web oficial, validación criptográfica de rutas BGP y endurecimiento de correo.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
+                {/* 1. Dark Web & Infostealers (Hudson Rock Cavalier) */}
+                <div className="p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Dark Web &amp; Infostealers
+                    </h3>
+                    <span className="text-[11px] font-mono text-slate-400">Hudson Rock</span>
+                  </div>
+                  {p.darkWebIntel?.available ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <span className="text-slate-500 dark:text-slate-400">Empleados expuestos</span>
+                          <p
+                            className={`mt-0.5 font-mono text-lg font-bold tabular-nums ${
+                              p.darkWebIntel.employeesCompromised > 0
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {p.darkWebIntel.employeesCompromised.toLocaleString('es-ES')}
+                          </p>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 dark:text-slate-400">Usuarios expuestos</span>
+                          <p
+                            className={`mt-0.5 font-mono text-lg font-bold tabular-nums ${
+                              p.darkWebIntel.usersCompromised > 0
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {p.darkWebIntel.usersCompromised.toLocaleString('es-ES')}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="space-y-1 text-[11px] text-slate-600 dark:text-slate-400">
+                        <p>
+                          Servicios corporativos:{' '}
+                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                            {p.darkWebIntel.totalCorporateServices}
+                          </span>
+                          {' · '}
+                          Terceros:{' '}
+                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                            {p.darkWebIntel.thirdPartyDomains}
+                          </span>
+                        </p>
+                        {p.darkWebIntel.topStealers.length > 0 && (
+                          <p className="truncate">
+                            Familias:{' '}
+                            <span className="font-mono text-slate-800 dark:text-slate-200">
+                              {p.darkWebIntel.topStealers.slice(0, 4).join(', ')}
+                            </span>
+                          </p>
+                        )}
+                        {p.darkWebIntel.lastStealerDate && (
+                          <p>
+                            Última infección:{' '}
+                            <span className="font-mono text-slate-700 dark:text-slate-300">
+                              {p.darkWebIntel.lastStealerDate.slice(0, 10)}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {p.darkWebIntel?.summary || 'Sin datos de infostealers disponibles para este activo.'}
+                    </p>
+                  )}
+                </div>
+
+                {/* 2. Mozilla MDN HTTP Observatory v2 & HSTS Preload */}
+                <div className="p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      HTTP Observatory &amp; HSTS
+                    </h3>
+                    <span className="text-[11px] font-mono text-slate-400">Mozilla MDN</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <span className="text-slate-500 dark:text-slate-400">Grado / Puntaje</span>
+                      {p.webObservatory?.observatoryAvailable && p.webObservatory.grade ? (
+                        <p
+                          className={`mt-0.5 font-mono text-lg font-bold tabular-nums ${
+                            (p.webObservatory.score ?? 0) >= 80
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : (p.webObservatory.score ?? 0) >= 55
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {p.webObservatory.grade}{' '}
+                          <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                            ({p.webObservatory.score ?? 0}/100)
+                          </span>
+                        </p>
+                      ) : (
+                        <p className="mt-0.5 font-mono text-sm font-semibold text-slate-500 dark:text-slate-400">
+                          No disponible
+                        </p>
+                      )}
+                    </div>
+                    <div>
+                      <span className="text-slate-500 dark:text-slate-400">HSTS Preload</span>
+                      <p
+                        className={`mt-0.5 text-sm font-semibold ${
+                          p.webObservatory?.hstsPreloadStatus === 'preloaded'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : p.webObservatory?.hstsPreloadStatus === 'pending'
+                              ? 'text-sky-600 dark:text-sky-400'
+                              : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        {p.webObservatory?.hstsPreloadStatus === 'preloaded'
+                          ? 'Preloaded'
+                          : p.webObservatory?.hstsPreloadStatus === 'pending'
+                            ? 'Pendiente'
+                            : p.webObservatory?.hstsPreloadStatus === 'unknown'
+                              ? 'No listado'
+                              : 'No verificado'}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    {p.webObservatory?.observatoryAvailable
+                      ? `Pruebas aprobadas: ${p.webObservatory.testsPassed}/${p.webObservatory.testsQuantity} (${p.webObservatory.testsFailed} fallidas en CSP, cookies, HSTS y cabeceras).`
+                      : 'Auditoría MDN Observatory aplica a dominios con servidor web accesible.'}
+                  </p>
+                </div>
+
+                {/* 3. BGP RPKI/ROA & Advanced Email (MTA-STS / BIMI) */}
+                <div className="p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      BGP RPKI &amp; Correo Avanzado
+                    </h3>
+                    <span className="text-[11px] font-mono text-slate-400">RIPEstat / DoH</span>
+                  </div>
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">Validación RPKI / ROA</span>
+                      <span
+                        className={`font-semibold ${
+                          p.advancedSignals?.rpkiStatus === 'valid'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : p.advancedSignals?.rpkiStatus === 'invalid'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : p.advancedSignals?.rpkiStatus === 'unknown'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {p.advancedSignals?.rpkiStatus === 'valid'
+                          ? 'Válido (ROA)'
+                          : p.advancedSignals?.rpkiStatus === 'invalid'
+                            ? 'Inválido (Alerta Hijack)'
+                            : p.advancedSignals?.rpkiStatus === 'unknown'
+                              ? 'Sin ROA'
+                              : 'No verificado'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">MTA-STS (TLS correo)</span>
+                      <span
+                        className={`font-semibold ${
+                          p.advancedSignals?.mtaStsPresent
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {p.assetType === 'domain'
+                          ? p.advancedSignals?.mtaStsPresent
+                            ? 'Activo'
+                            : 'No detectado'
+                          : 'N/A (IP)'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">BIMI (Identidad marca)</span>
+                      <span
+                        className={`font-semibold ${
+                          p.advancedSignals?.bimiPresent
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {p.assetType === 'domain'
+                          ? p.advancedSignals?.bimiPresent
+                            ? 'Activo'
+                            : 'No detectado'
+                          : 'N/A (IP)'}
+                      </span>
+                    </div>
+                  </div>
+                  {p.advancedSignals?.rpkiPrefix && (
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                      Ruta: {p.advancedSignals.rpkiPrefix} ({p.advancedSignals.rpkiAsn || 'ASN N/D'})
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] divide-y divide-slate-100 dark:divide-slate-800/80">
             <div className="px-6 py-4">
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -494,6 +713,7 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
         </div>
       )}
 
@@ -668,6 +888,30 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
                       {p.bgp.downstreamNeighbors.length ? p.bgp.downstreamNeighbors.join(', ') : 'Sin datos'}
                     </dd>
                   </div>
+                  {p.advancedSignals && (
+                    <div className="col-span-2 border-t border-slate-100 dark:border-slate-800 pt-3 flex items-center justify-between">
+                      <dt className="text-slate-500 dark:text-slate-400">Validación BGP RPKI / ROA</dt>
+                      <dd
+                        className={`font-semibold ${
+                          p.advancedSignals.rpkiStatus === 'valid'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : p.advancedSignals.rpkiStatus === 'invalid'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : p.advancedSignals.rpkiStatus === 'unknown'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {p.advancedSignals.rpkiStatus === 'valid'
+                          ? 'Válido (Protegido contra BGP Hijacking)'
+                          : p.advancedSignals.rpkiStatus === 'invalid'
+                            ? 'Inválido (Alerta de secuestro de prefijo)'
+                            : p.advancedSignals.rpkiStatus === 'unknown'
+                              ? 'Sin ROA registrado'
+                              : 'No verificado'}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
               </div>
 
@@ -933,7 +1177,7 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
                 IPs Comprometidas &amp; IOCs Correlacionados ({p.iocs.length})
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Correlación en tiempo real contra los 7 feeds abiertos de amenazas, URLhaus y CVEs detectados.
+                Correlación en tiempo real contra los 8 feeds abiertos de amenazas (incl. OpenPhish), URLhaus y CVEs detectados.
               </p>
             </div>
             <div className="overflow-x-auto">

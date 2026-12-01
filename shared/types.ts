@@ -275,6 +275,40 @@ export interface AttackSurfaceDriftEntry {
   alerts: string[];
 }
 
+export interface DarkWebInfostealerInfo {
+  available: boolean;
+  source: 'Hudson Rock Cavalier';
+  stealersCount: number;
+  employeesCompromised: number;
+  usersCompromised: number;
+  thirdPartyDomains: number;
+  totalCorporateServices: number;
+  lastStealerDate: string | null;
+  topStealers: string[];
+  summary: string;
+}
+
+export interface WebObservatoryInfo {
+  observatoryAvailable: boolean;
+  grade: string | null;
+  score: number | null;
+  testsPassed: number;
+  testsFailed: number;
+  testsQuantity: number;
+  detailsUrl: string | null;
+  hstsPreloadStatus: 'preloaded' | 'pending' | 'unknown' | 'unavailable';
+}
+
+export interface AdvancedNetworkSignals {
+  rpkiStatus: 'valid' | 'invalid' | 'unknown' | 'unavailable';
+  rpkiPrefix: string | null;
+  rpkiAsn: string | null;
+  mtaStsPresent: boolean;
+  mtaStsRecord: string | null;
+  bimiPresent: boolean;
+  bimiRecord: string | null;
+}
+
 export interface ReconPayload {
   target: string;
   assetType: AssetType;
@@ -299,6 +333,9 @@ export interface ReconPayload {
   rdap?: RdapDomainInfo | null;
   cveIntel?: CveRiskEnrichment[];
   compliance?: ComplianceControlMapping[];
+  darkWebIntel?: DarkWebInfostealerInfo;
+  webObservatory?: WebObservatoryInfo;
+  advancedSignals?: AdvancedNetworkSignals;
 }
 
 export interface ReconAssetRecord {

@@ -39,4 +39,6 @@ export interface WorkerEnv {
   OTX_API_KEY?: string;
   GREYNOISE_API_KEY?: string;
   HIBP_API_KEY?: string;
+  URLSCAN_API_KEY?: string;
+  CROWDSEC_API_KEY?: string;
 }

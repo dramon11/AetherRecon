@@ -19,6 +19,7 @@ interface DefaultProviderDef {
   timeoutMs: number;
   testSample: Record<string, string>;
   acceptHeader?: string;
+  method?: 'GET' | 'POST';
 }
 
 export const DEFAULT_OSINT_PROVIDERS: DefaultProviderDef[] = [
@@ -150,8 +151,30 @@ export const DEFAULT_OSINT_PROVIDERS: DefaultProviderDef[] = [
     timeoutMs: 8000,
     testSample: { ip: '1.1.1.1' },
   },
+  {
+    id: 'darkweb_hudsonrock',
+    category: 'vuln',
+    name: 'Hudson Rock Cavalier (Dark Web)',
+    description: 'Detección de infostealers, empleados/usuarios comprometidos y credenciales filtradas en dark web.',
+    defaultEndpoint: 'https://cavalier.hudsonrock.com/api/json/v2/osint-tools/search-by-domain?domain={domain}',
+    placeholders: ['{domain}'],
+    priority: 5,
+    timeoutMs: 6000,
+    testSample: { domain: 'example.com' },
+  },
+  {
+    id: 'feed_openphish',
+    category: 'vuln',
+    name: 'OpenPhish Threat Feed',
+    description: 'Feed gratuito en tiempo real de sitios y dominios de phishing activo.',
+    defaultEndpoint: 'https://openphish.com/feed.txt',
+    placeholders: [],
+    priority: 6,
+    timeoutMs: 8000,
+    testSample: {},
+  },
 
-  // Subdominios, Certificados, RDAP y BGP
+  // Subdominios, Certificados, RDAP, Web Observatory y BGP/RPKI
   {
     id: 'ct_crtsh',
     category: 'recon',
@@ -196,6 +219,40 @@ export const DEFAULT_OSINT_PROVIDERS: DefaultProviderDef[] = [
     priority: 4,
     timeoutMs: 5500,
     testSample: { ip: '1.1.1.1' },
+  },
+  {
+    id: 'web_observatory',
+    category: 'recon',
+    name: 'Mozilla MDN HTTP Observatory v2',
+    description: 'Calificación oficial web A+ a F evaluando CSP, HSTS, cookies, SRI y redirecciones HTTPS.',
+    defaultEndpoint: 'https://observatory-api.mdn.mozilla.net/api/v2/scan?host={domain}',
+    placeholders: ['{domain}'],
+    priority: 5,
+    timeoutMs: 7500,
+    testSample: { domain: 'mozilla.org' },
+    method: 'POST',
+  },
+  {
+    id: 'hsts_preload',
+    category: 'recon',
+    name: 'HSTS Preload List API v2',
+    description: 'Verifica si el dominio está blindado en la lista HSTS Preload de navegadores modernos.',
+    defaultEndpoint: 'https://hstspreload.org/api/v2/status?domain={domain}',
+    placeholders: ['{domain}'],
+    priority: 6,
+    timeoutMs: 5000,
+    testSample: { domain: 'google.com' },
+  },
+  {
+    id: 'rpki_ripestat',
+    category: 'recon',
+    name: 'RIPEstat RPKI Validation',
+    description: 'Validación criptográfica RPKI/ROA del prefijo BGP contra secuestro de rutas.',
+    defaultEndpoint: 'https://stat.ripe.net/data/rpki-validation/data.json?resource={asn}&prefix={prefix}',
+    placeholders: ['{asn}', '{prefix}'],
+    priority: 7,
+    timeoutMs: 5500,
+    testSample: { asn: '13335', prefix: '1.1.1.0/24' },
   },
 ];
 
@@ -269,6 +326,8 @@ export function validateOsintEndpointUrl(template: string): { ok: true } | { ok:
     domain: 'example.com',
     type: 'A',
     cve: 'CVE-2021-44228',
+    asn: '13335',
+    prefix: '1.1.1.0/24',
   });
 
   let parsed: URL;
@@ -387,6 +446,8 @@ export function buildSecretServicesStatus(env: WorkerEnv): SecretServiceStatus[]
     { envKey: 'OTX_API_KEY', name: 'AlienVault OTX', category: 'Passive DNS & Pulsos', configured: Boolean(env.OTX_API_KEY?.trim()) },
     { envKey: 'GREYNOISE_API_KEY', name: 'GreyNoise', category: 'Escaneo Masivo', configured: Boolean(env.GREYNOISE_API_KEY?.trim()) },
     { envKey: 'HIBP_API_KEY', name: 'Have I Been Pwned', category: 'Brechas de Datos', configured: Boolean(env.HIBP_API_KEY?.trim()) },
+    { envKey: 'URLSCAN_API_KEY', name: 'urlscan.io', category: 'Rastreo Web / Navegador', configured: Boolean(env.URLSCAN_API_KEY?.trim()) },
+    { envKey: 'CROWDSEC_API_KEY', name: 'CrowdSec CTI', category: 'Reputación Comunitaria', configured: Boolean(env.CROWDSEC_API_KEY?.trim()) },
   ];
 }
 
@@ -455,7 +516,7 @@ export async function handleAdminProviderRoutes(
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
       const res = await fetch(testedUrl, {
-        method: 'GET',
+        method: def.method || 'GET',
         redirect: 'manual',
         signal: controller.signal,
         headers: {

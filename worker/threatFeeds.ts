@@ -7,6 +7,7 @@ import type {
   ThreatsOverviewResponse,
 } from '../shared/types.ts';
 import type { WorkerEnv } from './types.ts';
+import { getProviderById } from './providerConfig.ts';
 import { countryCodeToFlag, isValidIpv4, isPrivateOrReservedIpv4 } from './validation.ts';
 
 export interface StoredFeedItem {
@@ -51,6 +52,7 @@ export const FEED_DEFINITIONS: FeedDefinition[] = [
   { id: 'sslbl', name: 'abuse.ch SSL Blacklist', category: 'Certificados C2', severity: 'Crítico', isCompromisedIpFeed: true },
   { id: 'cins', name: 'CINS Army (CINSscore)', category: 'IPs Comprometidas', severity: 'Alto', isCompromisedIpFeed: true },
   { id: 'et_compromised', name: 'Proofpoint Emerging Threats', category: 'IPs Comprometidas', severity: 'Crítico', isCompromisedIpFeed: true },
+  { id: 'openphish', name: 'OpenPhish Phishing Feed', category: 'Phishing Activo', severity: 'Crítico', isCompromisedIpFeed: false },
   { id: 'tor_exit', name: 'Tor Project Exit List', category: 'Nodos de Salida Tor', severity: 'Medio', isCompromisedIpFeed: false },
 ];
 
@@ -444,6 +446,53 @@ async function fetchSingleFeed(def: FeedDefinition, env: WorkerEnv): Promise<{
       return {
         status: 'ok',
         payload: { ips: Array.from(ipsSet), domains: [], items },
+        totalCount: total,
+      };
+    }
+
+    // 8. OpenPhish Community Phishing Feed (free active phishing URLs & domains)
+    if (def.id === 'openphish') {
+      const cfg = await getProviderById(env, 'feed_openphish');
+      if (cfg && !cfg.enabled) {
+        return {
+          status: 'degraded',
+          payload: { ips: [], domains: [], items: [] },
+          totalCount: 0,
+          errorMessage: 'Desactivado desde Administración → APIs OSINT',
+        };
+      }
+      const feedUrl = cfg?.endpointTemplate || 'https://openphish.com/feed.txt';
+      const res = await fetchWithTimeout(feedUrl, {}, cfg?.timeoutMs || 8000);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      let total = 0;
+      for (const rawLine of text.split('\n')) {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('http')) continue;
+        const parsed = extractHostFromUrl(line);
+        if (!parsed) continue;
+        total++;
+        if (parsed.isIp) {
+          if (ipsSet.size < 1500) ipsSet.add(parsed.host);
+        } else {
+          if (domainsSet.size < 2500) domainsSet.add(parsed.host);
+        }
+        if (items.length < 75) {
+          items.push({
+            indicator: parsed.host,
+            type: parsed.isIp ? 'ip' : 'domain',
+            severity: 'Crítico',
+            malwareFamily: 'Phishing',
+            category: 'Phishing Activo',
+            isCompromisedIp: parsed.isIp,
+            lastSeen: now,
+            description: `URL de phishing activo reportada en OpenPhish: ${line.slice(0, 120)}`,
+          });
+        }
+      }
+      return {
+        status: 'ok',
+        payload: { ips: Array.from(ipsSet), domains: Array.from(domainsSet), items },
         totalCount: total,
       };
     }
@@ -1135,14 +1184,19 @@ export async function queryExternalThreatApis(
     })()
   );
 
-  // 5. URLScan.io (Public Search API)
+  // 5. URLScan.io (Public Search API — enhanced with optional URLSCAN_API_KEY)
   tasks.push(
     (async () => {
       try {
-        const q = domain ? `domain:${domain}` : `ip:${ip}`;
+        const q = domain ? `page.domain:${domain}` : `ip:${ip}`;
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        const hasKey = Boolean(env.URLSCAN_API_KEY?.trim());
+        if (hasKey) {
+          headers['API-Key'] = env.URLSCAN_API_KEY!.trim();
+        }
         const res = await fetchWithTimeout(
-          `https://urlscan.io/api/v1/search/?q=${encodeURIComponent(q)}&size=5`,
-          {},
+          `https://urlscan.io/api/v1/search/?q=${encodeURIComponent(q)}&size=8`,
+          { headers },
           5500
         );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1236,6 +1290,84 @@ export async function queryExternalThreatApis(
       }
     })()
   );
+
+  // 7. CrowdSec CTI (optional free API key — 50 req/day community threat intelligence)
+  if (env.CROWDSEC_API_KEY?.trim() && isValidIpv4(ip)) {
+    tasks.push(
+      (async () => {
+        try {
+          const res = await fetchWithTimeout(
+            `https://cti.api.crowdsec.net/v2/smoke/${encodeURIComponent(ip)}`,
+            {
+              headers: {
+                'x-api-key': env.CROWDSEC_API_KEY!.trim(),
+                Accept: 'application/json',
+              },
+            },
+            5500
+          );
+          if (res.status === 404) {
+            results.push({
+              provider: 'CrowdSec CTI',
+              configured: true,
+              status: 'checked',
+              verdict: 'Sin reportes comunitarios',
+              details: 'La IP no registra comportamiento atacante en la red comunitaria de CrowdSec.',
+            });
+            return;
+          }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const json = (await res.json()) as {
+            reputation?: string;
+            ip_range_score?: number;
+            background_noise_score?: number;
+            behaviors?: Array<{ label?: string; name?: string }>;
+          };
+          const rep = (json.reputation || 'unknown').toLowerCase();
+          const behaviors = (json.behaviors || [])
+            .map((b) => b.label || b.name || '')
+            .filter(Boolean)
+            .slice(0, 4);
+          if (rep === 'malicious' || rep === 'suspicious') {
+            extraFlaggedSources.push('CrowdSec CTI');
+          }
+          results.push({
+            provider: 'CrowdSec CTI',
+            configured: true,
+            status: 'checked',
+            verdict:
+              rep === 'malicious'
+                ? 'Malicioso (CrowdSec)'
+                : rep === 'suspicious'
+                  ? 'Sospechoso (CrowdSec)'
+                  : rep === 'safe' || rep === 'benign'
+                    ? 'Benigno'
+                    : `Clasificación: ${rep}`,
+            details: behaviors.length
+              ? `Comportamientos observados: ${behaviors.join(', ')}.`
+              : `Reputación comunitaria CrowdSec: ${rep}.`,
+            scoreOrCount: json.background_noise_score,
+          });
+        } catch {
+          results.push({
+            provider: 'CrowdSec CTI',
+            configured: true,
+            status: 'error',
+            verdict: 'Error',
+            details: 'No se pudo consultar la API CrowdSec CTI.',
+          });
+        }
+      })()
+    );
+  } else {
+    results.push({
+      provider: 'CrowdSec CTI',
+      configured: false,
+      status: 'unconfigured',
+      verdict: 'API key opcional',
+      details: 'Configura CROWDSEC_API_KEY en el servidor (plan gratuito 50 req/día) para reputación comunitaria.',
+    });
+  }
 
   await Promise.all(tasks);
   return { results, extraFlaggedSources, urlhausMaliciousCount, abuseConfidenceScore, vtMaliciousCount };

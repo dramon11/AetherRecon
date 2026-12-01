@@ -110,6 +110,8 @@ async function startServer() {
     OTX_API_KEY: process.env.OTX_API_KEY,
     GREYNOISE_API_KEY: process.env.GREYNOISE_API_KEY,
     HIBP_API_KEY: process.env.HIBP_API_KEY,
+    URLSCAN_API_KEY: process.env.URLSCAN_API_KEY,
+    CROWDSEC_API_KEY: process.env.CROWDSEC_API_KEY,
   };
 
   // Raw body capture for /api/* so we pass an exact Web Request to the Worker router

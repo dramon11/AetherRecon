@@ -298,6 +298,26 @@ function buildPriorityRoadmap(asset: ReconAssetRecord, p?: ReconPayload): Priori
     });
   }
 
+  if (p?.darkWebIntel?.available && p.darkWebIntel.employeesCompromised > 0) {
+    actions.push({
+      priority: 'Crítica',
+      sla: '24 - 48 horas',
+      domain: 'Dark Web / Infostealers',
+      finding: `Hudson Rock Cavalier reporta ${p.darkWebIntel.employeesCompromised} empleado(s) y ${p.darkWebIntel.usersCompromised} usuario(s) comprometidos por malware infostealer${p.darkWebIntel.topStealers.length ? ` (${p.darkWebIntel.topStealers.slice(0, 3).join(', ')})` : ''}.`,
+      action: 'Revocar sesiones y tokens activos de inmediato, forzar cambio de credenciales corporativas y exigir MFA resistente a phishing (FIDO2/Passkeys).',
+    });
+  }
+
+  if (p?.advancedSignals?.rpkiStatus === 'invalid') {
+    actions.push({
+      priority: 'Alta',
+      sla: '7 días',
+      domain: 'Enrutamiento BGP / RPKI',
+      finding: `El prefijo BGP ${p.advancedSignals.rpkiPrefix || p.bgp?.prefix || 'anunciado'} presenta validación RPKI/ROA inválida, exponiendo el tráfico a secuestro BGP.`,
+      action: 'Corregir el registro ROA en el RIR correspondiente (ARIN, RIPE, LACNIC) y coordinar validación ROV con el proveedor upstream.',
+    });
+  }
+
   const critPorts = (p?.shodan?.ports || []).filter(
     (pt) => (!pt.state || pt.state === 'Abierto') && (pt.risk === 'Crítico' || pt.risk === 'Alto')
   );
@@ -1243,6 +1263,56 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
           ? cleanPdfText(p.shodan.cpes.slice(0, 6).join('  |  '))
           : 'Sin CPEs reportados en Shodan InternetDB',
       ],
+      [
+        'Dark Web / Infostealers (Hudson Rock)',
+        p?.darkWebIntel?.available
+          ? cleanPdfText(
+              `Empleados comprometidos: ${p.darkWebIntel.employeesCompromised}  |  Usuarios: ${p.darkWebIntel.usersCompromised}  |  Servicios corp.: ${p.darkWebIntel.totalCorporateServices}${
+                p.darkWebIntel.topStealers.length ? `  |  Stealers: ${p.darkWebIntel.topStealers.slice(0, 4).join(', ')}` : ''
+              }`
+            )
+          : cleanPdfText(p?.darkWebIntel?.summary || 'Sin registros de infostealers consultados'),
+      ],
+      [
+        'Mozilla HTTP Observatory & HSTS Preload',
+        p?.webObservatory
+          ? cleanPdfText(
+              `Observatory v2: ${
+                p.webObservatory.observatoryAvailable && p.webObservatory.grade
+                  ? `Grado ${p.webObservatory.grade} (${p.webObservatory.score ?? 0}/100, ${p.webObservatory.testsPassed}/${p.webObservatory.testsQuantity} pruebas)`
+                  : 'No disponible'
+              }  |  HSTS Preload: ${
+                p.webObservatory.hstsPreloadStatus === 'preloaded'
+                  ? 'Preloaded'
+                  : p.webObservatory.hstsPreloadStatus === 'pending'
+                    ? 'Pendiente'
+                    : p.webObservatory.hstsPreloadStatus === 'unknown'
+                      ? 'No listado'
+                      : 'No verificado'
+              }`
+            )
+          : 'No evaluado',
+      ],
+      [
+        'Validación BGP RPKI/ROA & MTA-STS / BIMI',
+        p?.advancedSignals
+          ? cleanPdfText(
+              `RPKI/ROA: ${
+                p.advancedSignals.rpkiStatus === 'valid'
+                  ? 'Válido'
+                  : p.advancedSignals.rpkiStatus === 'invalid'
+                    ? 'Inválido (Riesgo BGP Hijacking)'
+                    : p.advancedSignals.rpkiStatus === 'unknown'
+                      ? 'Sin ROA'
+                      : 'No verificado'
+              }  |  MTA-STS: ${
+                asset.assetType === 'domain' ? (p.advancedSignals.mtaStsPresent ? 'Activo' : 'No detectado') : 'N/A'
+              }  |  BIMI: ${
+                asset.assetType === 'domain' ? (p.advancedSignals.bimiPresent ? 'Activo' : 'No detectado') : 'N/A'
+              }`
+            )
+          : 'No evaluado',
+      ],
     ],
     theme: 'plain',
     headStyles: {
@@ -1276,7 +1346,7 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
     doc,
     '05',
     'Inteligencia de Vulnerabilidades (KEV/EPSS) y Amenazas (IOCs)',
-    'Priorización real de explotación (CISA KEV + FIRST EPSS) y correlación en 7 feeds de amenazas',
+    'Priorización real de explotación (CISA KEV + FIRST EPSS) y correlación en 8 feeds de amenazas (incl. OpenPhish)',
     y,
     marginL,
     contentW
@@ -1666,6 +1736,64 @@ export async function exportAssetExcel(asset: ReconAssetRecord): Promise<void> {
     [{ value: 'SPF' }, { value: safeCell(p?.dns?.emailSecurity.spf.policy || 'N/A') }],
     [{ value: 'DKIM Selectores' }, { value: safeCell(p?.dns?.emailSecurity.dkim.selectorsFound.join(', ') || 'No detectado') }],
     [{ value: 'DMARC' }, { value: safeCell(p?.dns?.emailSecurity.dmarc.policy || 'N/A') }],
+    [
+      { value: 'Dark Web Infostealers (Hudson Rock)' },
+      {
+        value: safeCell(
+          p?.darkWebIntel?.available
+            ? `Empleados: ${p.darkWebIntel.employeesCompromised} | Usuarios: ${p.darkWebIntel.usersCompromised} | Servicios: ${p.darkWebIntel.totalCorporateServices}`
+            : p?.darkWebIntel?.summary || 'Sin datos'
+        ),
+      },
+    ],
+    [
+      { value: 'Mozilla HTTP Observatory v2' },
+      {
+        value: safeCell(
+          p?.webObservatory?.observatoryAvailable && p.webObservatory.grade
+            ? `Grado ${p.webObservatory.grade} (${p.webObservatory.score ?? 0}/100, ${p.webObservatory.testsPassed}/${p.webObservatory.testsQuantity} pruebas)`
+            : 'No disponible'
+        ),
+      },
+    ],
+    [
+      { value: 'HSTS Preload' },
+      {
+        value: safeCell(
+          p?.webObservatory?.hstsPreloadStatus === 'preloaded'
+            ? 'Preloaded'
+            : p?.webObservatory?.hstsPreloadStatus === 'pending'
+              ? 'Pendiente'
+              : p?.webObservatory?.hstsPreloadStatus === 'unknown'
+                ? 'No listado'
+                : 'No verificado'
+        ),
+      },
+    ],
+    [
+      { value: 'Validacion BGP RPKI/ROA' },
+      {
+        value: safeCell(
+          p?.advancedSignals?.rpkiStatus === 'valid'
+            ? 'Valido'
+            : p?.advancedSignals?.rpkiStatus === 'invalid'
+              ? 'Invalido (Riesgo Hijacking)'
+              : p?.advancedSignals?.rpkiStatus === 'unknown'
+                ? 'Sin ROA'
+                : 'No verificado'
+        ),
+      },
+    ],
+    [
+      { value: 'Correo Avanzado (MTA-STS / BIMI)' },
+      {
+        value: safeCell(
+          asset.assetType === 'domain' && p?.advancedSignals
+            ? `MTA-STS: ${p.advancedSignals.mtaStsPresent ? 'Activo' : 'No detectado'} | BIMI: ${p.advancedSignals.bimiPresent ? 'Activo' : 'No detectado'}`
+            : 'N/A'
+        ),
+      },
+    ],
     [{ value: 'Fecha de Analisis' }, { value: safeCell(asset.analyzedAt) }],
     [{ value: 'Notas del Analista' }, { value: safeCell(asset.analystNotes || '') }],
   ];

@@ -1,10 +1,12 @@
 import type {
+  AdvancedNetworkSignals,
   AssetType,
   BgpNetflowInfo,
   BreachInfo,
   CorrelatedIOC,
   CveDetailResponse,
   CveRiskEnrichment,
+  DarkWebInfostealerInfo,
   DnsblHit,
   DnsInfo,
   GeoAsnInfo,
@@ -22,6 +24,7 @@ import type {
   SslTlsInfo,
   SubdomainEntry,
   ThreatVerdict,
+  WebObservatoryInfo,
 } from '../shared/types.ts';
 import type { WorkerEnv } from './types.ts';
 import {
@@ -40,8 +43,11 @@ import {
 import {
   buildComplianceMapping,
   enrichCvesWithKevAndEpss,
+  fetchDarkWebInfostealers,
   fetchHttpSecurityAudit,
   fetchRdapAndDnssec,
+  fetchRpkiAndAdvancedSignals,
+  fetchWebObservatoryAndPreload,
 } from './enterpriseOsint.ts';
 import {
   buildProviderUrl,
@@ -1462,6 +1468,9 @@ function calculateTenFactorScore(params: {
   httpSecurity?: HttpSecurityAudit;
   rdap?: RdapDomainInfo | null;
   cveIntel?: CveRiskEnrichment[];
+  darkWebIntel?: DarkWebInfostealerInfo;
+  webObservatory?: WebObservatoryInfo;
+  advancedSignals?: AdvancedNetworkSignals;
 }): { factors: RiskFactorBreakdown[]; riskScore: number; riskGrade: RiskGrade; threatVerdict: ThreatVerdict } {
   const {
     assetType,
@@ -1479,6 +1488,9 @@ function calculateTenFactorScore(params: {
     httpSecurity,
     rdap,
     cveIntel = [],
+    darkWebIntel,
+    webObservatory,
+    advancedSignals,
   } = params;
 
   const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
@@ -1608,8 +1620,21 @@ function calculateTenFactorScore(params: {
       f3Recs.push(`Configurar cabeceras de seguridad faltantes (${missingHeaders.slice(0, 3).join(', ')}).`);
     }
   }
+  if (webObservatory?.observatoryAvailable && webObservatory.score !== null) {
+    f3Score = clamp(f3Score * 0.7 + webObservatory.score * 0.3);
+    f3Findings.push(
+      `Mozilla HTTP Observatory v2: Grado ${webObservatory.grade} (${webObservatory.score}/100 · ${webObservatory.testsPassed}/${webObservatory.testsQuantity} pruebas aprobadas).`
+    );
+    if (webObservatory.score < 70) {
+      f3Recs.push('Mejorar calificación en Mozilla HTTP Observatory endureciendo CSP, cookies (Secure/HttpOnly/SameSite) y SRI.');
+    }
+  }
+  if (webObservatory?.hstsPreloadStatus === 'preloaded') {
+    f3Score = clamp(f3Score + 4);
+    f3Findings.push('HSTS Preload activo en la lista global de navegadores (protección estricta contra downgrade).');
+  }
 
-  // 4. Higiene DNS, DNSSEC y RDAP (weight 8%)
+  // 4. Higiene DNS, DNSSEC, RDAP y Enrutamiento RPKI (weight 8%)
   let f4Score = 85;
   const f4Findings: string[] = [];
   const f4Recs: string[] = [];
@@ -1656,18 +1681,36 @@ function calculateTenFactorScore(params: {
     f4Findings.push('Objetivo tipo IP; los registros DNS de zona y RDAP aplican principalmente a dominios.');
     f4Recs.push('Verificar registro PTR (rDNS) coherente con el servicio alojado.');
   }
+  if (advancedSignals?.rpkiStatus === 'valid') {
+    f4Score = clamp(f4Score + 5);
+    f4Findings.push(`RPKI/ROA BGP válido para ${advancedSignals.rpkiPrefix || 'el prefijo'} (${advancedSignals.rpkiAsn || 'ASN'}), protegiendo contra secuestro de rutas.`);
+  } else if (advancedSignals?.rpkiStatus === 'invalid') {
+    f4Score = clamp(f4Score - 15);
+    f4Findings.push(`ALERTA RPKI INVÁLIDO para ${advancedSignals.rpkiPrefix || 'el prefijo'} (${advancedSignals.rpkiAsn || 'ASN'}): riesgo de anomalía o secuestro BGP.`);
+    f4Recs.push('Corregir registro ROA/RPKI del prefijo BGP con el ISP o RIR (ARIN/LACNIC/RIPE).');
+  } else if (advancedSignals?.rpkiStatus === 'unknown') {
+    f4Findings.push(`Prefijo BGP ${advancedSignals.rpkiPrefix || ''} sin firma ROA/RPKI publicada.`);
+  }
 
-  // 5. Seguridad de correo (SPF/DKIM/DMARC) (weight 9%)
+  // 5. Seguridad de correo (SPF/DKIM/DMARC/MTA-STS/BIMI) (weight 9%)
   let f5Score = 85;
   const f5Findings: string[] = [];
   const f5Recs: string[] = [];
   if (dns) {
     const { spf, dkim, dmarc } = dns.emailSecurity;
-    f5Score = clamp(spf.score * 0.35 + dkim.score * 0.25 + dmarc.score * 0.4);
-    f5Findings.push(`SPF: ${spf.present ? spf.policy : 'ausente'} · DKIM: ${dkim.present ? dkim.selectorsFound.join(', ') : 'no detectado en selectores comunes'} · DMARC: ${dmarc.present ? dmarc.policy : 'ausente'}.`);
+    let mailScore = spf.score * 0.35 + dkim.score * 0.25 + dmarc.score * 0.4;
+    if (advancedSignals?.mtaStsPresent) mailScore += 4;
+    if (advancedSignals?.bimiPresent) mailScore += 2;
+    f5Score = clamp(mailScore);
+    f5Findings.push(
+      `SPF: ${spf.present ? spf.policy : 'ausente'} · DKIM: ${dkim.present ? dkim.selectorsFound.join(', ') : 'no detectado en selectores comunes'} · DMARC: ${dmarc.present ? dmarc.policy : 'ausente'}${
+        advancedSignals?.mtaStsPresent ? ' · MTA-STS: activo' : ''
+      }${advancedSignals?.bimiPresent ? ' · BIMI: activo' : ''}.`
+    );
     if (!spf.present || spf.policy === 'permissive') f5Recs.push('Configurar registro SPF con política estricta (-all).');
     if (!dmarc.present || dmarc.policy === 'none') f5Recs.push('Implementar política DMARC en modo quarantine o reject con reporte RUA.');
     if (!dkim.present) f5Recs.push('Habilitar firma criptográfica DKIM en todos los proveedores de correo autorizados.');
+    if (!advancedSignals?.mtaStsPresent) f5Recs.push('Publicar política MTA-STS (_mta-sts) para forzar cifrado TLS en correo entrante.');
     if (f5Recs.length === 0) f5Recs.push('Mantener monitoreo continuo de reportes DMARC agregados (RUA).');
   } else {
     f5Findings.push('Auditoría SPF/DKIM/DMARC no aplica directamente a direcciones IP sin dominio asociado.');
@@ -1699,7 +1742,7 @@ function calculateTenFactorScore(params: {
           `${compromisedIps.length} coincidencias de IP comprometida y ${threatIocs.length} IOCs correlacionados en feeds de amenazas.`,
           ...(isTorExit ? ['La IP coincide con un nodo de salida activo de la red Tor.'] : []),
         ]
-      : ['Sin coincidencias en los 7 feeds de inteligencia de amenazas ni en URLhaus.'];
+      : ['Sin coincidencias en los 8 feeds de inteligencia de amenazas (incluyendo OpenPhish y URLhaus).'];
   const f7Recs =
     f7Score < 80
       ? ['Aislar el activo de inmediato, auditar conexiones activas y bloquear IOCs en firewall/SIEM.']
@@ -1728,16 +1771,38 @@ function calculateTenFactorScore(params: {
       ? ['Eliminar inmediatamente los registros CNAME colgantes o reclamar los recursos cloud correspondientes.']
       : ['Revisar inventario de subdominios/hostnames asociados a la IP y desmantelar activos huérfanos regularmente.'];
 
-  // 9. Historial de filtraciones / data breaches (weight 7%)
-  const f9Score = clamp(100 - Math.min(breaches.breachCount, 5) * 16);
-  const f9Findings =
-    breaches.breachCount > 0
-      ? [`${breaches.breachCount} incidentes de filtración registrados (${breaches.source}).`]
-      : [`Sin filtraciones públicas registradas (${breaches.source}).`];
+  // 9. Historial de filtraciones, Dark Web & Infostealers (weight 7%)
+  const empComp = darkWebIntel?.available ? darkWebIntel.employeesCompromised : 0;
+  const usrComp = darkWebIntel?.available ? darkWebIntel.usersCompromised : 0;
+  const infostealerPenalty =
+    (empComp > 0 ? Math.min(45, 18 + Math.round(Math.log2(empComp + 1) * 7)) : 0) +
+    (usrComp > 0 ? Math.min(20, Math.round(Math.log2(usrComp + 1) * 3)) : 0);
+  const f9Score = clamp(100 - Math.min(breaches.breachCount, 5) * 14 - infostealerPenalty);
+  const f9Findings: string[] = [];
+  if (breaches.breachCount > 0) {
+    f9Findings.push(`${breaches.breachCount} incidentes de filtración registrados (${breaches.source}).`);
+  } else {
+    f9Findings.push(`Sin filtraciones públicas registradas en ${breaches.source}.`);
+  }
+  if (darkWebIntel?.available) {
+    if (empComp > 0 || usrComp > 0) {
+      f9Findings.push(
+        `Dark Web / Infostealers (Hudson Rock): ${empComp} empleado(s) y ${usrComp} usuario(s) comprometidos${
+          darkWebIntel.topStealers.length ? ` (${darkWebIntel.topStealers.slice(0, 3).join(', ')})` : ''
+        }.`
+      );
+    } else {
+      f9Findings.push('Hudson Rock Cavalier: sin registros de infostealers ni credenciales corporativas robadas.');
+    }
+  }
   const f9Recs =
-    breaches.breachCount > 0
-      ? ['Forzar rotación de credenciales corporativas, activar MFA resistente a phishing y monitorear credenciales filtradas.']
-      : ['Mantener políticas de contraseñas robustas y autenticación multifactor obligatoria.'];
+    empComp > 0
+      ? [
+          'Forzar restablecimiento inmediato de contraseñas y revocación de sesiones/cookies para empleados afectados por infostealers, además de exigir MFA resistente a phishing (FIDO2) y escaneo EDR.',
+        ]
+      : breaches.breachCount > 0 || usrComp > 0
+        ? ['Forzar rotación de credenciales corporativas, activar MFA resistente a phishing y monitorear credenciales filtradas.']
+        : ['Mantener políticas de contraseñas robustas y autenticación multifactor obligatoria.'];
 
   // 10. Exposición de servicios sensibles o mal configurados (weight 9%)
   // Solo considera puertos sensibles confirmados Abiertos (peso completo) o No verificados (peso reducido); excluye Filtrados/Cerrados.
@@ -1830,8 +1895,8 @@ export async function runFullReconScan(
     primaryIp = publicIp || '';
   }
 
-  // Load threat feed cache & run parallel OSINT queries (including HTTP Security & RDAP/DNSSEC)
-  const [feedIndex, geo, shodan, dnsbl, breaches, externalApis, httpSecurity, rdap] = await Promise.all([
+  // Load threat feed cache & run parallel OSINT queries (including HTTP Security, RDAP, Hudson Rock Dark Web & Mozilla Observatory)
+  const [feedIndex, geo, shodan, dnsbl, breaches, externalApis, httpSecurity, rdap, darkWebIntel, webObservatory] = await Promise.all([
     getThreatFeedIndex(env, true),
     primaryIp ? fetchGeoAsn(primaryIp, env) : Promise.resolve<GeoAsnInfo>({
       ip: '',
@@ -1861,6 +1926,8 @@ export async function runFullReconScan(
     queryExternalThreatApis(primaryIp, assetType === 'domain' ? target : null, env),
     fetchHttpSecurityAudit(target, assetType),
     assetType === 'domain' ? fetchRdapAndDnssec(target, env) : Promise.resolve<RdapDomainInfo | null>(null),
+    fetchDarkWebInfostealers(assetType === 'domain' ? target : null, env),
+    fetchWebObservatoryAndPreload(assetType === 'domain' ? target : null, env),
   ]);
 
   // Enumerate ALL subdomains & hostnames AND enrich CVEs with CISA KEV + FIRST EPSS in parallel
@@ -1981,6 +2048,18 @@ export async function runFullReconScan(
 
   const bgp = await fetchBgpMetadata(primaryIp, isTorExit, ipFlaggedSources.size, env);
 
+  // Run RPKI validation (using discovered BGP prefix/ASN) + MTA-STS & BIMI TXT checks
+  const advancedSignals = await fetchRpkiAndAdvancedSignals({
+    domain: assetType === 'domain' ? target : null,
+    bgpPrefix: bgp.prefix,
+    bgpAsns: bgp.asns,
+    env,
+    queryDohTxt: async (name: string) => {
+      const r = await queryDoh(name, 'TXT', env);
+      return r.answers.map((a) => a.data);
+    },
+  });
+
   // Backfill ASN & Organization from authoritative RIPEstat BGP when geo provider lacked ASN metadata
   if (geo.asn === 'N/D' && bgp.asns.length > 0) {
     geo.asn = bgp.asns[0];
@@ -2008,6 +2087,9 @@ export async function runFullReconScan(
     httpSecurity,
     rdap,
     cveIntel,
+    darkWebIntel,
+    webObservatory,
+    advancedSignals,
   });
 
   const compliance = buildComplianceMapping(factors, httpSecurity, rdap, cveIntel);
@@ -2036,6 +2118,9 @@ export async function runFullReconScan(
     rdap,
     cveIntel,
     compliance,
+    darkWebIntel,
+    webObservatory,
+    advancedSignals,
   };
 }
 
