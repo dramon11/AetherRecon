@@ -518,7 +518,7 @@ function applyRunningChrome(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.2);
     doc.setTextColor(...PALETTE.muted);
-    doc.text('AetherRecon  |  Creado por Dionicio Hilario', marginL, pageH - 10.8);
+    doc.text('AetherRecon  |  EASM & TPRM', marginL, pageH - 10.8);
     doc.text(`ID: ${reportId}  |  ${shortDate}`, pageW / 2, pageH - 10.8, { align: 'center' });
 
     doc.setFont('helvetica', 'bold');
@@ -582,7 +582,7 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.2);
   doc.setTextColor(...PALETTE.lightMuted);
-  doc.text('Creado por Dionicio Hilario', marginL + 14, 25.2);
+  doc.text('EASM · TPRM · Threat Intelligence', marginL + 14, 25.2);
 
   // Formal TLP classification box top-right
   doc.setDrawColor(217, 119, 6);
@@ -825,7 +825,7 @@ export async function exportAssetPdf(asset: ReconAssetRecord): Promise<void> {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.6);
   doc.setTextColor(...PALETTE.muted);
-  doc.text('Creado por Dionicio Hilario', marginL, pageH - 11.5);
+  doc.text('EASM · TPRM · Threat Intelligence', marginL, pageH - 11.5);
   doc.text(
     'Documento confidencial basado en telemetría pasiva OSINT. Distribución exclusiva para Dirección y Seguridad.',
     pageW - marginL,
@@ -1730,7 +1730,7 @@ export async function exportAssetExcel(asset: ReconAssetRecord): Promise<void> {
   // Sheet 1: Resumen
   const resumenSheet: ExcelRow[] = [
     headerRow(['Campo', 'Valor']),
-    [{ value: 'Plataforma' }, { value: 'AetherRecon — Creado por Dionicio Hilario' }],
+    [{ value: 'Plataforma' }, { value: 'AetherRecon — EASM & TPRM' }],
     [{ value: 'Objetivo' }, { value: safeCell(asset.target) }],
     [{ value: 'Tipo de Activo' }, { value: asset.assetType.toUpperCase() }],
     [{ value: 'Etiqueta TPRM' }, { value: safeCell(asset.ownershipTag) }],
@@ -2095,7 +2095,7 @@ export async function exportTprmPortfolioPdf({
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.2);
   doc.setTextColor(...PALETTE.lightMuted);
-  doc.text('Creado por Dionicio Hilario', marginL + 14, 25.2);
+  doc.text('EASM · TPRM · Threat Intelligence', marginL + 14, 25.2);
 
   doc.setDrawColor(217, 119, 6);
   doc.setLineWidth(0.35);
@@ -2269,7 +2269,7 @@ export async function exportTprmPortfolioPdf({
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.6);
   doc.setTextColor(...PALETTE.muted);
-  doc.text('Creado por Dionicio Hilario', marginL, pageH - 11.5);
+  doc.text('EASM · TPRM · Threat Intelligence', marginL, pageH - 11.5);
   doc.text(
     'Informe ejecutivo consolidado para Comité de Riesgos, Auditoría Interna y Dirección de Seguridad.',
     pageW - marginL,
@@ -2632,7 +2632,7 @@ export async function exportTprmPortfolioExcel({
   // Sheet 1: Resumen_Ejecutivo
   const resumenSheet: ExcelRow[] = [
     headerRow(['Indicador de Portafolio TPRM / GRC', 'Valor']),
-    [{ value: 'Plataforma' }, { value: 'AetherRecon — Creado por Dionicio Hilario' }],
+    [{ value: 'Plataforma' }, { value: 'AetherRecon — EASM & TPRM' }],
     [{ value: 'Fecha de Generación' }, { value: new Date().toISOString() }],
     [{ value: 'Proveedores Registrados' }, { value: vendors.length }],
     [{ value: 'Proveedores Riesgo Residual Alto/Crítico' }, { value: criticalOrHighVendors }],

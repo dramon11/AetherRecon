@@ -152,13 +152,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
             </div>
           </div>
 
-          {/* Quiet institutional footer */}
-          <footer className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
-            <span>AetherRecon</span>
-            <span aria-hidden="true">·</span>
-            <span>Superficie de Ataque Externa &amp; TPRM</span>
-            <span aria-hidden="true">·</span>
-            <span>Creado por Dionicio Hilario</span>
+          {/* Quiet institutional footer describing application management purpose */}
+          <footer className="max-w-xl text-xs leading-relaxed text-slate-400">
+            Gestión continua de superficie de ataque externa (EASM), evaluación de riesgo de terceros (TPRM), monitoreo de amenazas y control de planes de remediación con SLA.
           </footer>
         </section>
 
@@ -209,7 +205,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
                       required
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Dionicio Hilario"
+                      placeholder="Nombre y Apellido"
                       className="w-full min-h-[44px] rounded-lg border border-slate-700/90 bg-[#0B1120]/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none transition-colors"
                     />
                   </div>
@@ -401,10 +397,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
               </>
             )}
 
-            <div className="mt-8 border-t border-slate-800/80 pt-5 text-xs text-slate-400">
-              <p>Sesiones cifradas con control de acceso basado en roles y auditoría administrativa.</p>
-              <p className="mt-2 text-slate-500 lg:hidden">
-                AetherRecon · Creado por Dionicio Hilario
+            <div className="mt-8 border-t border-slate-800/80 pt-5 text-xs leading-relaxed text-slate-400">
+              <p>
+                Plataforma orientada a la gestión de superficie de ataque externa (EASM), gobierno de riesgo de terceros (TPRM), inteligencia de amenazas y seguimiento de remediación con SLA.
               </p>
             </div>
           </div>
