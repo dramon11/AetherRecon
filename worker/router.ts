@@ -20,7 +20,14 @@ import {
   validateEmail,
   validateUsername,
 } from './validation.ts';
-import { analyzeNetFlowData, countActiveOpenPorts, lookupCveDetails, runFullReconScan } from './osint.ts';
+import {
+  analyzeNetFlowData,
+  countActiveOpenPorts,
+  lookupCveDetails,
+  recalculateAssetRiskFromPayload,
+  runFullReconScan,
+  verifyAssetPortsLive,
+} from './osint.ts';
 import { getThreatsOverview, syncAllThreatFeeds } from './threatFeeds.ts';
 import { handleEnterpriseRoutes, recordAssetSnapshot } from './tprmRoutes.ts';
 import { handleAdminProviderRoutes } from './providerConfig.ts';
@@ -803,6 +810,95 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         .run();
 
       return jsonResponse({ ok: true, updatedAt: now, ownershipTag: nextTag, analystNotes: notes });
+    }
+
+    const assetVerifyPortsMatch = /^\/api\/assets\/([^/]+)\/verify-ports$/.exec(path);
+    if (assetVerifyPortsMatch && method === 'POST') {
+      const assetId = decodeURIComponent(assetVerifyPortsMatch[1]);
+      const body = await parseJsonBody<{ extraPorts?: number[] }>(request);
+      const row = await env.DB.prepare('SELECT * FROM recon_assets WHERE id = ?')
+        .bind(assetId)
+        .first<ReconAssetRow>();
+      if (!row) {
+        return jsonResponse({ error: 'Activo no encontrado en la bóveda.' }, 404);
+      }
+
+      let payload: ReconPayload;
+      try {
+        payload = JSON.parse(row.payload_json) as ReconPayload;
+      } catch {
+        return jsonResponse({ error: 'Datos del activo corruptos; ejecuta un re-escaneo completo.' }, 422);
+      }
+
+      const targetIp = payload.primaryIp || row.primary_ip || '';
+      if (!targetIp) {
+        return jsonResponse({ error: 'Este activo no tiene una dirección IPv4 pública resuelta para verificar puertos.' }, 400);
+      }
+
+      const extraPorts = Array.isArray(body?.extraPorts)
+        ? body.extraPorts
+            .map((p) => Number(p))
+            .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+            .slice(0, 10)
+        : [];
+
+      const { ports, verifiedAt } = await verifyAssetPortsLive(
+        targetIp,
+        payload.shodan?.ports || [],
+        env,
+        payload.assetType === 'domain' ? payload.target : undefined,
+        extraPorts
+      );
+
+      const updatedPayload = recalculateAssetRiskFromPayload({
+        ...payload,
+        shodan: {
+          ...(payload.shodan || { ip: targetIp, hostnames: [], tags: [], cpes: [], vulns: [], available: true }),
+          ip: targetIp,
+          ports,
+          available: true,
+        },
+      });
+
+      const openPortsCount = countActiveOpenPorts(ports);
+      const now = new Date().toISOString();
+
+      await env.DB.prepare(
+        `UPDATE recon_assets SET
+          risk_score = ?, risk_grade = ?, threat_verdict = ?, open_ports_count = ?,
+          payload_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+        .bind(
+          updatedPayload.riskScore,
+          updatedPayload.riskGrade,
+          updatedPayload.threatVerdict,
+          openPortsCount,
+          JSON.stringify(updatedPayload),
+          now,
+          assetId
+        )
+        .run();
+
+      const updatedRow: ReconAssetRow = {
+        ...row,
+        risk_score: updatedPayload.riskScore,
+        risk_grade: updatedPayload.riskGrade,
+        threat_verdict: updatedPayload.threatVerdict,
+        open_ports_count: openPortsCount,
+        payload_json: JSON.stringify(updatedPayload),
+        updated_at: now,
+      };
+
+      const summary = {
+        open: ports.filter((p) => !p.state || p.state === 'Abierto').length,
+        filtered: ports.filter((p) => p.state === 'Filtrado').length,
+        closed: ports.filter((p) => p.state === 'Cerrado').length,
+        unverified: ports.filter((p) => p.state === 'No verificado').length,
+        total: ports.length,
+      };
+
+      return jsonResponse({ asset: mapAssetRow(updatedRow, true), verifiedAt, summary });
     }
 
     const assetMatch = /^\/api\/assets\/([^/]+)$/.exec(path);

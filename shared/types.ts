@@ -50,6 +50,8 @@ export interface PortExposure {
   state?: PortState;
   verificationSource?: string;
   latencyMs?: number | null;
+  banner?: string | null;
+  verifiedAt?: string | null;
 }
 
 export interface ShodanInfo {

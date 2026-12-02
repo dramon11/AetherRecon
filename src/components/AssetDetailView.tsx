@@ -1,16 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
+  CheckCircle2,
   FileSpreadsheet,
   FileText,
+  HelpCircle,
   Loader2,
   RefreshCw,
   Save,
   Search,
+  ShieldCheck,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import type { OwnershipTag, ReconAssetRecord } from '../../shared/types';
 import { api } from '../lib/api';
@@ -64,6 +69,13 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
   const [exportingExcel, setExportingExcel] = useState(false);
   const [subQuery, setSubQuery] = useState('');
   const [showAllSubs, setShowAllSubs] = useState(false);
+  const [verifyingPorts, setVerifyingPorts] = useState(false);
+  const [portFilter, setPortFilter] = useState<'all' | 'open' | 'filtered' | 'closed' | 'unverified'>('all');
+  const [customPortInput, setCustomPortInput] = useState('');
+  const [portVerifyFeedback, setPortVerifyFeedback] = useState<{
+    kind: 'ok' | 'error';
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -149,6 +161,46 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
     } finally {
       setExportingExcel(false);
     }
+  };
+
+  const handleVerifyPorts = async (extraPorts?: number[]) => {
+    if (!asset || verifyingPorts) return;
+    setVerifyingPorts(true);
+    setPortVerifyFeedback(null);
+    try {
+      const res = await api.verifyAssetPorts(asset.id, extraPorts);
+      setAsset(res.asset);
+      onAssetUpdated(res.asset);
+      setPortVerifyFeedback({
+        kind: 'ok',
+        message: `Verificación activa completada (${res.summary.total} evaluados): ${res.summary.open} abiertos, ${res.summary.filtered} filtrados, ${res.summary.closed} cerrados${res.summary.unverified > 0 ? `, ${res.summary.unverified} sin verificar` : ''}. Puntaje actualizado.`,
+      });
+    } catch (err) {
+      setPortVerifyFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'No se pudo completar la verificación de puertos.',
+      });
+    } finally {
+      setVerifyingPorts(false);
+    }
+  };
+
+  const handleProbeCustomPorts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = customPortInput
+      .split(/[\s,;]+/)
+      .map((t) => Number(t.trim()))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535);
+    const unique = Array.from(new Set(parsed)).slice(0, 10);
+    if (unique.length === 0) {
+      setPortVerifyFeedback({
+        kind: 'error',
+        message: 'Ingresa uno o más puertos válidos entre 1 y 65535 (ej: 22, 443, 3389).',
+      });
+      return;
+    }
+    await handleVerifyPorts(unique);
+    setCustomPortInput('');
   };
 
   if (loading) {
@@ -749,117 +801,223 @@ export const AssetDetailView: React.FC<AssetDetailViewProps> = ({
       {activeTab === 'network' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Shodan InternetDB + Active TCP/Nmap Verified Ports */}
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
-              <div className="border-b border-slate-200 dark:border-slate-800 px-6 py-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                    Puertos y Servicios (Shodan + Verificación TCP/Nmap)
-                  </h2>
-                  {p.shodan.ports.length > 0 && (
-                    <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums">
-                      <span className="font-semibold text-rose-600 dark:text-rose-400">
-                        {p.shodan.ports.filter((pt) => !pt.state || pt.state === 'Abierto').length} Abiertos
-                      </span>
-                      <span className="font-semibold text-sky-600 dark:text-sky-400">
-                        {p.shodan.ports.filter((pt) => pt.state === 'Filtrado').length} Filtrados
-                      </span>
-                      <span className="text-slate-500 dark:text-slate-400">
-                        {p.shodan.ports.filter((pt) => pt.state === 'Cerrado').length} Cerrados
-                      </span>
+            {/* Shodan InternetDB + Active TCP/HTTP/Nmap Verified Ports */}
+            {(() => {
+              const allPorts = p.shodan.ports;
+              const openCount = allPorts.filter((pt) => !pt.state || pt.state === 'Abierto').length;
+              const filteredCount = allPorts.filter((pt) => pt.state === 'Filtrado').length;
+              const closedCount = allPorts.filter((pt) => pt.state === 'Cerrado').length;
+              const unverifiedCount = allPorts.filter((pt) => pt.state === 'No verificado').length;
+              const filteredList = allPorts.filter((pt) => {
+                const st = pt.state || 'Abierto';
+                if (portFilter === 'open') return st === 'Abierto';
+                if (portFilter === 'filtered') return st === 'Filtrado';
+                if (portFilter === 'closed') return st === 'Cerrado';
+                if (portFilter === 'unverified') return st === 'No verificado';
+                return true;
+              });
+
+              return (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
+                  <div className="border-b border-slate-200 dark:border-slate-800 px-6 py-4 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                          Puertos y Servicios — Verificación Activa (TCP / HTTP / Nmap)
+                        </h2>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          IP: <span className="font-mono">{p.primaryIp || 'N/D'}</span>
+                          {' · '}Tags: {p.shodan.tags.length ? p.shodan.tags.join(', ') : 'Ninguno'}
+                          {' · '}Filtrados/cerrados no penalizan el puntaje.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyPorts()}
+                        disabled={verifyingPorts || !p.primaryIp}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {verifyingPorts ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Activity className="h-3.5 w-3.5" />
+                        )}
+                        {verifyingPorts ? 'Verificando en vivo...' : 'Verificar puertos ahora'}
+                      </button>
+                    </div>
+
+                    {/* Verification summary & interactive filter */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-900 p-1 text-[11px] font-medium tabular-nums">
+                        {(
+                          [
+                            { id: 'all', label: `Todos (${allPorts.length})` },
+                            { id: 'open', label: `Abiertos (${openCount})` },
+                            { id: 'filtered', label: `Filtrados (${filteredCount})` },
+                            { id: 'closed', label: `Cerrados (${closedCount})` },
+                            ...(unverifiedCount > 0 ? [{ id: 'unverified' as const, label: `Sin verificar (${unverifiedCount})` }] : []),
+                          ] as const
+                        ).map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setPortFilter(tab.id)}
+                            className={`rounded-md px-2.5 py-1 transition-colors whitespace-nowrap cursor-pointer ${
+                              portFilter === tab.id
+                                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs font-semibold'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Custom port probe form */}
+                      <form onSubmit={handleProbeCustomPorts} className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={customPortInput}
+                          onChange={(e) => setCustomPortInput(e.target.value)}
+                          placeholder="Probar puerto (ej: 22, 3389)"
+                          aria-label="Probar puertos específicos"
+                          className="w-44 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={verifyingPorts || !p.primaryIp || !customPortInput.trim()}
+                          className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          Probar
+                        </button>
+                      </form>
+                    </div>
+
+                    {portVerifyFeedback && (
+                      <p
+                        className={`rounded-lg border px-3 py-2 text-xs ${
+                          portVerifyFeedback.kind === 'ok'
+                            ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                            : 'border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        {portVerifyFeedback.message}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                          <th className="px-4 py-2.5">Puerto</th>
+                          <th className="px-4 py-2.5">Servicio</th>
+                          <th className="px-4 py-2.5">Estado Verificado</th>
+                          <th className="px-4 py-2.5">Riesgo</th>
+                          <th className="px-4 py-2.5">Verificación &amp; Banner</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                        {filteredList.length === 0 ? (
+                          <tr>
+                            <td colSpan={5} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
+                              {allPorts.length === 0
+                                ? 'Sin puertos expuestos detectados. Usa "Verificar puertos ahora" o prueba un puerto específico.'
+                                : 'No hay puertos en esta categoría de estado.'}
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredList.map((pt) => {
+                            const portState = pt.state || 'Abierto';
+                            const stateClass =
+                              portState === 'Abierto'
+                                ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                : portState === 'Filtrado'
+                                  ? 'text-sky-600 dark:text-sky-400 font-semibold'
+                                  : portState === 'Cerrado'
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                    : 'text-amber-600 dark:text-amber-400 font-medium';
+                            const StateIcon =
+                              portState === 'Abierto'
+                                ? CheckCircle2
+                                : portState === 'Filtrado'
+                                  ? ShieldCheck
+                                  : portState === 'Cerrado'
+                                    ? XCircle
+                                    : HelpCircle;
+                            return (
+                              <tr
+                                key={pt.port}
+                                className={
+                                  portState === 'Filtrado' || portState === 'Cerrado'
+                                    ? 'opacity-85 bg-slate-50/40 dark:bg-slate-900/25'
+                                    : ''
+                                }
+                              >
+                                <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                                  {pt.port}
+                                </td>
+                                <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">{pt.service}</td>
+                                <td className={`px-4 py-2.5 whitespace-nowrap ${stateClass}`}>
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <StateIcon className="h-3.5 w-3.5 shrink-0" />
+                                    <span>{portState}</span>
+                                    {pt.latencyMs != null && pt.latencyMs > 0 ? (
+                                      <span className="font-mono text-[10px] font-normal text-slate-400 tabular-nums">
+                                        {pt.latencyMs}ms
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                </td>
+                                <td className={`px-4 py-2.5 whitespace-nowrap ${severityTextClass(pt.risk)}`}>
+                                  {pt.risk}
+                                </td>
+                                <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                                  <p>{pt.note}</p>
+                                  {pt.banner && (
+                                    <p className="text-[11px] font-mono text-sky-700 dark:text-sky-300 mt-0.5 break-all">
+                                      Banner: {pt.banner}
+                                    </p>
+                                  )}
+                                  {pt.verificationSource && (
+                                    <p className="text-[11px] font-mono text-slate-400 dark:text-slate-500 mt-0.5">
+                                      {pt.verificationSource}
+                                      {pt.verifiedAt
+                                        ? ` · ${new Date(pt.verifiedAt).toLocaleTimeString('es-ES', {
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                            second: '2-digit',
+                                          })}`
+                                        : ''}
+                                    </p>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                  {(p.shodan.cpes.length > 0 || p.shodan.hostnames.length > 0) && (
+                    <div className="border-t border-slate-200 dark:border-slate-800 px-6 py-4 space-y-2 text-xs">
+                      {p.shodan.hostnames.length > 0 && (
+                        <p className="text-slate-600 dark:text-slate-400">
+                          <strong className="text-slate-800 dark:text-slate-200">Hostnames:</strong>{' '}
+                          <span className="font-mono">{p.shodan.hostnames.join(', ')}</span>
+                        </p>
+                      )}
+                      {p.shodan.cpes.length > 0 && (
+                        <p className="text-slate-600 dark:text-slate-400">
+                          <strong className="text-slate-800 dark:text-slate-200">CPEs:</strong>{' '}
+                          <span className="font-mono">{p.shodan.cpes.join(', ')}</span>
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  IP consultada: <span className="font-mono">{p.primaryIp || 'N/D'}</span> · Tags:{' '}
-                  {p.shodan.tags.length ? p.shodan.tags.join(', ') : 'Ninguno'} · Los puertos filtrados/cerrados por firewall no penalizan el puntaje.
-                </p>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                      <th className="px-4 py-2.5">Puerto</th>
-                      <th className="px-4 py-2.5">Servicio</th>
-                      <th className="px-4 py-2.5">Estado</th>
-                      <th className="px-4 py-2.5">Riesgo</th>
-                      <th className="px-4 py-2.5">Verificación &amp; Detalle</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {p.shodan.ports.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
-                          Sin puertos expuestos detectados en Shodan InternetDB ni en verificación activa TCP/Nmap.
-                        </td>
-                      </tr>
-                    ) : (
-                      p.shodan.ports.map((pt) => {
-                        const portState = pt.state || 'Abierto';
-                        const stateClass =
-                          portState === 'Abierto'
-                            ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                            : portState === 'Filtrado'
-                              ? 'text-sky-600 dark:text-sky-400 font-semibold'
-                              : portState === 'Cerrado'
-                                ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                : 'text-amber-600 dark:text-amber-400 font-medium';
-                        return (
-                          <tr
-                            key={pt.port}
-                            className={
-                              portState === 'Filtrado' || portState === 'Cerrado'
-                                ? 'opacity-80 bg-slate-50/40 dark:bg-slate-900/25'
-                                : ''
-                            }
-                          >
-                            <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                              {pt.port}
-                            </td>
-                            <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">{pt.service}</td>
-                            <td className={`px-4 py-2.5 whitespace-nowrap ${stateClass}`}>
-                              {portState}
-                              {pt.latencyMs ? (
-                                <span className="ml-1 font-mono text-[10px] font-normal text-slate-400">
-                                  ({pt.latencyMs}ms)
-                                </span>
-                              ) : null}
-                            </td>
-                            <td className={`px-4 py-2.5 whitespace-nowrap ${severityTextClass(pt.risk)}`}>
-                              {pt.risk}
-                            </td>
-                            <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
-                              <p>{pt.note}</p>
-                              {pt.verificationSource && (
-                                <p className="text-[11px] font-mono text-slate-400 dark:text-slate-500 mt-0.5">
-                                  Fuente: {pt.verificationSource}
-                                </p>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              {(p.shodan.cpes.length > 0 || p.shodan.hostnames.length > 0) && (
-                <div className="border-t border-slate-200 dark:border-slate-800 px-6 py-4 space-y-2 text-xs">
-                  {p.shodan.hostnames.length > 0 && (
-                    <p className="text-slate-600 dark:text-slate-400">
-                      <strong className="text-slate-800 dark:text-slate-200">Hostnames:</strong>{' '}
-                      <span className="font-mono">{p.shodan.hostnames.join(', ')}</span>
-                    </p>
-                  )}
-                  {p.shodan.cpes.length > 0 && (
-                    <p className="text-slate-600 dark:text-slate-400">
-                      <strong className="text-slate-800 dark:text-slate-200">CPEs:</strong>{' '}
-                      <span className="font-mono">{p.shodan.cpes.join(', ')}</span>
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
+              );
+            })()}
 
             {/* BGP RIPEstat & SSL/TLS */}
             <div className="space-y-6">

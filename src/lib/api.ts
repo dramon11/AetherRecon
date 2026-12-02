@@ -113,6 +113,16 @@ export const api = {
       method: 'DELETE',
     }),
 
+  verifyAssetPorts: (id: string, extraPorts?: number[]) =>
+    apiFetch<{
+      asset: ReconAssetRecord;
+      verifiedAt: string;
+      summary: { open: number; filtered: number; closed: number; unverified: number; total: number };
+    }>(`/api/assets/${encodeURIComponent(id)}/verify-ports`, {
+      method: 'POST',
+      body: JSON.stringify(extraPorts && extraPorts.length ? { extraPorts } : {}),
+    }),
+
   // Threats & NetFlow
   getThreatsOverview: () => apiFetch<ThreatsOverviewResponse>('/api/threats/overview'),
 
