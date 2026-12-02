@@ -152,10 +152,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
             </div>
           </div>
 
-          {/* Quiet institutional footer describing application management purpose */}
-          <footer className="max-w-xl text-xs leading-relaxed text-slate-400">
-            Gestión continua de superficie de ataque externa (EASM), evaluación de riesgo de terceros (TPRM), monitoreo de amenazas y control de planes de remediación con SLA.
-          </footer>
+          <div aria-hidden="true" />
         </section>
 
         {/* Right column: Authentication / Initial bootstrap workspace */}
