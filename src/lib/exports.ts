@@ -2785,5 +2785,1563 @@ export async function exportTprmPortfolioExcel({
   ]).toFile(safeFilename('Portafolio_TPRM_SLA_Cumplimiento', 'xlsx'));
 }
 
+// ============================================================================
+// CONSOLIDATED ASSET VAULT EXECUTIVE REPORT (PDF + MULTI-SHEET EXCEL)
+// ============================================================================
+
+interface VaultPrevalentIssue {
+  key: string;
+  label: string;
+  severity: 'Crítico' | 'Alto' | 'Medio';
+  count: number;
+  pct: number;
+  examples: string[];
+}
+
+interface VaultAggregatedCve {
+  cveId: string;
+  inCisaKev: boolean;
+  kevName: string | null;
+  kevRansomware: string | null;
+  kevDueDate: string | null;
+  maxEpss: number | null;
+  affectedAssets: string[];
+  impactSummary: string;
+}
+
+function buildVaultAnalytics(assets: ReconAssetRecord[]) {
+  const total = assets.length;
+  const domainCount = assets.filter((a) => a.assetType === 'domain').length;
+  const ipCount = assets.filter((a) => a.assetType === 'ip').length;
+  const avgScore = total ? Math.round(assets.reduce((s, a) => s + a.riskScore, 0) / total) : 0;
+  const consolidatedGrade = gradeFromPortfolioScore(avgScore);
+
+  const grades: RiskGrade[] = ['A', 'B', 'C', 'D', 'F'];
+  const gradeDist = grades.map((g) => {
+    const count = assets.filter((a) => a.riskGrade === g).length;
+    return { grade: g, count, pct: total ? Math.round((count / total) * 100) : 0 };
+  });
+
+  const lowGradeAssets = assets.filter((a) => a.riskGrade === 'D' || a.riskGrade === 'F');
+  const lowGradePct = total ? Math.round((lowGradeAssets.length / total) * 100) : 0;
+  const compromisedAssets = assets.filter((a) => a.threatVerdict === 'Comprometido');
+  const suspiciousAssets = assets.filter((a) => a.threatVerdict === 'Sospechoso');
+  const cleanAssets = assets.filter((a) => a.threatVerdict === 'Limpio');
+
+  let totalOpenPorts = 0;
+  let totalFilteredPorts = 0;
+  let totalClosedPorts = 0;
+  let totalCriticalOpenPorts = 0;
+  let totalSubdomains = 0;
+  let totalTakeovers = 0;
+  let totalIocs = 0;
+  let totalDarkWebEmployees = 0;
+  let totalDarkWebUsers = 0;
+  let totalBreaches = 0;
+  let assetsWithDarkWeb = 0;
+
+  const cveMap = new Map<string, VaultAggregatedCve>();
+  const assetCveBreakdown: Array<{
+    target: string;
+    grade: RiskGrade;
+    score: number;
+    kevCount: number;
+    otherCveCount: number;
+    totalCves: number;
+  }> = [];
+
+  const openCriticalPortsRows: Array<{
+    target: string;
+    ip: string;
+    port: number;
+    service: string;
+    state: string;
+    risk: string;
+    banner: string;
+    source: string;
+  }> = [];
+
+  const issueTrackers: Array<{
+    key: string;
+    label: string;
+    severity: 'Crítico' | 'Alto' | 'Medio';
+    targets: Set<string>;
+  }> = [
+    { key: 'kev', label: 'Vulnerabilidades activamente explotadas (CISA KEV)', severity: 'Crítico', targets: new Set() },
+    { key: 'crit_ports', label: 'Servicios/puertos sensibles abiertos confirmados', severity: 'Crítico', targets: new Set() },
+    { key: 'darkweb', label: 'Exposición corporativa en Dark Web / Infostealers', severity: 'Alto', targets: new Set() },
+    { key: 'takeover', label: 'Riesgo de Subdomain Takeover (CNAME colgante)', severity: 'Alto', targets: new Set() },
+    { key: 'ssl', label: 'Certificado SSL/TLS expirado o próximo a vencer', severity: 'Alto', targets: new Set() },
+    { key: 'dmarc', label: 'DMARC ausente o política permisiva (p=none)', severity: 'Alto', targets: new Set() },
+    { key: 'csp', label: 'Cabecera Content-Security-Policy (CSP) ausente', severity: 'Medio', targets: new Set() },
+    { key: 'hsts', label: 'Cabecera HSTS ausente o no endurecida', severity: 'Medio', targets: new Set() },
+    { key: 'xcto', label: 'Cabecera X-Content-Type-Options ausente', severity: 'Medio', targets: new Set() },
+    { key: 'xfo', label: 'Cabecera X-Frame-Options ausente', severity: 'Medio', targets: new Set() },
+    { key: 'cookies', label: 'Cookies de sesión sin atributos Secure/HttpOnly', severity: 'Medio', targets: new Set() },
+    { key: 'dnssec', label: 'DNSSEC no firmado en el dominio', severity: 'Medio', targets: new Set() },
+    { key: 'tlock', label: 'Dominio sin bloqueo de transferencia (Transfer Lock)', severity: 'Medio', targets: new Set() },
+    { key: 'rpki', label: 'RPKI/ROA inválido o ausente en prefijo BGP', severity: 'Medio', targets: new Set() },
+    { key: 'nowaf', label: 'Aplicación web expuesta sin WAF/CDN identificable', severity: 'Medio', targets: new Set() },
+  ];
+  const issueByKey = new Map(issueTrackers.map((t) => [t.key, t]));
+
+  const countryMap = new Map<
+    string,
+    { code: string; name: string; count: number; scoreSum: number; lowGrade: number }
+  >();
+
+  for (const asset of assets) {
+    const p = asset.payload;
+    totalSubdomains += asset.subdomainCount;
+    totalTakeovers += asset.takeoverRiskCount;
+    totalIocs += asset.iocCount;
+
+    // Country footprint
+    const cc = (asset.countryCode || 'N/D').toUpperCase();
+    const cname = asset.countryName || 'Desconocido';
+    const cEntry = countryMap.get(cc) || { code: cc, name: cname, count: 0, scoreSum: 0, lowGrade: 0 };
+    cEntry.count += 1;
+    cEntry.scoreSum += asset.riskScore;
+    if (asset.riskGrade === 'D' || asset.riskGrade === 'F') cEntry.lowGrade += 1;
+    countryMap.set(cc, cEntry);
+
+    // Ports
+    const ports = p?.shodan?.ports || [];
+    if (ports.length > 0) {
+      let hasCritOpen = false;
+      for (const pt of ports) {
+        const st = pt.state || 'Abierto';
+        if (st === 'Abierto') {
+          totalOpenPorts += 1;
+          if (pt.risk === 'Crítico' || pt.risk === 'Alto') {
+            totalCriticalOpenPorts += 1;
+            hasCritOpen = true;
+            openCriticalPortsRows.push({
+              target: asset.target,
+              ip: asset.primaryIp || 'N/D',
+              port: pt.port,
+              service: pt.service,
+              state: st,
+              risk: pt.risk,
+              banner: pt.banner || '',
+              source: pt.verificationSource || 'Sonda TCP/HTTP',
+            });
+          }
+        } else if (st === 'Filtrado') {
+          totalFilteredPorts += 1;
+        } else if (st === 'Cerrado') {
+          totalClosedPorts += 1;
+        }
+      }
+      if (hasCritOpen) issueByKey.get('crit_ports')!.targets.add(asset.target);
+    } else {
+      totalOpenPorts += asset.openPortsCount;
+    }
+
+    // CVEs & KEV / EPSS
+    const cveIntelList = p?.cveIntel || [];
+    const rawVulns = p?.shodan?.vulns || [];
+    const seenCvesOnAsset = new Set<string>();
+    let assetKev = 0;
+
+    for (const c of cveIntelList) {
+      seenCvesOnAsset.add(c.cveId);
+      if (c.inCisaKev) assetKev += 1;
+      const existing = cveMap.get(c.cveId) || {
+        cveId: c.cveId,
+        inCisaKev: false,
+        kevName: null,
+        kevRansomware: null,
+        kevDueDate: null,
+        maxEpss: null,
+        affectedAssets: [],
+        impactSummary: '',
+      };
+      if (c.inCisaKev) existing.inCisaKev = true;
+      if (c.kevName && !existing.kevName) existing.kevName = c.kevName;
+      if (c.kevRansomware && !existing.kevRansomware) existing.kevRansomware = c.kevRansomware;
+      if (c.kevDueDate && !existing.kevDueDate) existing.kevDueDate = c.kevDueDate;
+      if (c.epssScore !== null && (existing.maxEpss === null || c.epssScore > existing.maxEpss)) {
+        existing.maxEpss = c.epssScore;
+      }
+      if (!existing.affectedAssets.includes(asset.target)) {
+        existing.affectedAssets.push(asset.target);
+      }
+      cveMap.set(c.cveId, existing);
+    }
+    for (const v of rawVulns) {
+      if (seenCvesOnAsset.has(v)) continue;
+      seenCvesOnAsset.add(v);
+      const existing = cveMap.get(v) || {
+        cveId: v,
+        inCisaKev: false,
+        kevName: null,
+        kevRansomware: null,
+        kevDueDate: null,
+        maxEpss: null,
+        affectedAssets: [],
+        impactSummary: '',
+      };
+      if (!existing.affectedAssets.includes(asset.target)) {
+        existing.affectedAssets.push(asset.target);
+      }
+      cveMap.set(v, existing);
+    }
+
+    const totalAssetCves = Math.max(seenCvesOnAsset.size, asset.cveCount);
+    if (totalAssetCves > 0) {
+      assetCveBreakdown.push({
+        target: asset.target,
+        grade: asset.riskGrade,
+        score: asset.riskScore,
+        kevCount: assetKev,
+        otherCveCount: Math.max(0, totalAssetCves - assetKev),
+        totalCves: totalAssetCves,
+      });
+    }
+    if (assetKev > 0) issueByKey.get('kev')!.targets.add(asset.target);
+
+    // Dark Web & Breaches
+    const emp = p?.darkWebIntel?.employeesCompromised || 0;
+    const usr = p?.darkWebIntel?.usersCompromised || 0;
+    const brCount = p?.breaches?.breachCount || 0;
+    totalDarkWebEmployees += emp;
+    totalDarkWebUsers += usr;
+    totalBreaches += brCount;
+    if (emp > 0 || usr > 0 || brCount > 0) {
+      assetsWithDarkWeb += 1;
+      if (emp > 0 || brCount > 0) issueByKey.get('darkweb')!.targets.add(asset.target);
+    }
+
+    // Subdomain Takeover
+    if (asset.takeoverRiskCount > 0) issueByKey.get('takeover')!.targets.add(asset.target);
+
+    // SSL/TLS
+    if (p?.ssl && (p.ssl.status === 'Expirado' || p.ssl.status === 'Por vencer')) {
+      issueByKey.get('ssl')!.targets.add(asset.target);
+    }
+
+    // Email Security (Domains)
+    if (p?.dns?.emailSecurity) {
+      const dm = p.dns.emailSecurity.dmarc;
+      if (!dm.present || dm.policy === 'none' || dm.policy === 'missing') {
+        issueByKey.get('dmarc')!.targets.add(asset.target);
+      }
+    }
+
+    // HTTP Headers, Cookies & WAF
+    if (p?.httpSecurity?.reachable) {
+      const headers = p.httpSecurity.headers || [];
+      const findMissing = (needle: string) =>
+        headers.some((h) => h.name.toLowerCase().includes(needle) && h.status !== 'ok');
+      if (findMissing('content-security-policy')) issueByKey.get('csp')!.targets.add(asset.target);
+      if (findMissing('strict-transport-security')) issueByKey.get('hsts')!.targets.add(asset.target);
+      if (findMissing('x-content-type-options')) issueByKey.get('xcto')!.targets.add(asset.target);
+      if (findMissing('x-frame-options')) issueByKey.get('xfo')!.targets.add(asset.target);
+      if ((p.httpSecurity.cookieIssues || []).length > 0) {
+        issueByKey.get('cookies')!.targets.add(asset.target);
+      }
+      if (!p.httpSecurity.wafDetected) {
+        issueByKey.get('nowaf')!.targets.add(asset.target);
+      }
+    }
+
+    // RDAP / DNSSEC / RPKI
+    if (p?.rdap?.available) {
+      if (!p.rdap.dnssecSigned) issueByKey.get('dnssec')!.targets.add(asset.target);
+      if (!p.rdap.transferLock) issueByKey.get('tlock')!.targets.add(asset.target);
+    }
+    if (p?.advancedSignals?.rpkiStatus === 'invalid' || p?.advancedSignals?.rpkiStatus === 'unknown') {
+      issueByKey.get('rpki')!.targets.add(asset.target);
+    }
+  }
+
+  // Finalize CVE impact summaries & sort
+  const aggregatedCves = Array.from(cveMap.values()).map((c) => {
+    const parts: string[] = [];
+    if (c.kevName) parts.push(c.kevName);
+    if (c.inCisaKev) {
+      parts.push(
+        c.kevRansomware && c.kevRansomware.toLowerCase() === 'known'
+          ? 'Explotación activa confirmada en campañas de ransomware (CISA KEV)'
+          : 'Explotación activa confirmada en catálogo CISA KEV'
+      );
+    } else if (c.maxEpss !== null && c.maxEpss >= 0.4) {
+      parts.push(`Alta probabilidad de explotación en 30 días (EPSS ${(c.maxEpss * 100).toFixed(1)}%)`);
+    } else {
+      parts.push('Vulnerabilidad pública correlacionada en servicios expuestos; requiere parcheo preventivo');
+    }
+    return { ...c, impactSummary: parts.join(' — ') };
+  });
+
+  aggregatedCves.sort(
+    (a, b) =>
+      Number(b.inCisaKev) - Number(a.inCisaKev) ||
+      b.affectedAssets.length - a.affectedAssets.length ||
+      (b.maxEpss ?? -1) - (a.maxEpss ?? -1) ||
+      a.cveId.localeCompare(b.cveId)
+  );
+
+  assetCveBreakdown.sort(
+    (a, b) => b.kevCount - a.kevCount || b.totalCves - a.totalCves || a.score - b.score
+  );
+
+  const prevalentIssues: VaultPrevalentIssue[] = issueTrackers
+    .filter((t) => t.targets.size > 0)
+    .map((t) => ({
+      key: t.key,
+      label: t.label,
+      severity: t.severity,
+      count: t.targets.size,
+      pct: total ? Math.round((t.targets.size / total) * 100) : 0,
+      examples: Array.from(t.targets).slice(0, 5),
+    }))
+    .sort((a, b) => b.count - a.count || (a.severity === 'Crítico' ? -1 : 1));
+
+  const countryBreakdown = Array.from(countryMap.values())
+    .map((c) => ({
+      ...c,
+      pct: total ? Math.round((c.count / total) * 100) : 0,
+      avgScore: c.count ? Math.round(c.scoreSum / c.count) : 0,
+    }))
+    .sort((a, b) => b.count - a.count || a.avgScore - b.avgScore);
+
+  const totalKevInstances = assetCveBreakdown.reduce((s, x) => s + x.kevCount, 0);
+  const uniqueKevCount = aggregatedCves.filter((c) => c.inCisaKev).length;
+  const highEpssCount = aggregatedCves.filter((c) => !c.inCisaKev && (c.maxEpss ?? 0) >= 0.4).length;
+  const assetsWithKevCount = assetCveBreakdown.filter((x) => x.kevCount > 0).length;
+  const sharedCvesCount = aggregatedCves.filter((c) => c.affectedAssets.length >= 2).length;
+
+  const rankedBestToWorst = [...assets].sort(
+    (a, b) => b.riskScore - a.riskScore || a.target.localeCompare(b.target)
+  );
+  const rankedWorstFirst = [...assets].sort(
+    (a, b) => a.riskScore - b.riskScore || b.cveCount - a.cveCount || a.target.localeCompare(b.target)
+  );
+
+  const compliance = computePortfolioCompliance(assets);
+
+  return {
+    total,
+    domainCount,
+    ipCount,
+    avgScore,
+    consolidatedGrade,
+    gradeDist,
+    lowGradeAssets,
+    lowGradePct,
+    compromisedAssets,
+    suspiciousAssets,
+    cleanAssets,
+    totalOpenPorts,
+    totalFilteredPorts,
+    totalClosedPorts,
+    totalCriticalOpenPorts,
+    totalSubdomains,
+    totalTakeovers,
+    totalIocs,
+    totalDarkWebEmployees,
+    totalDarkWebUsers,
+    totalBreaches,
+    assetsWithDarkWeb,
+    aggregatedCves,
+    assetCveBreakdown,
+    totalKevInstances,
+    uniqueKevCount,
+    highEpssCount,
+    assetsWithKevCount,
+    sharedCvesCount,
+    openCriticalPortsRows,
+    prevalentIssues,
+    countryBreakdown,
+    rankedBestToWorst,
+    rankedWorstFirst,
+    compliance,
+  };
+}
+
+function gradeFillRgb(grade: RiskGrade): RGB {
+  if (grade === 'A') return PALETTE.emerald;
+  if (grade === 'B') return [22, 163, 74] as RGB;
+  if (grade === 'C') return PALETTE.amber;
+  if (grade === 'D') return PALETTE.orange;
+  return PALETTE.crimson;
+}
+
+export async function exportVaultPortfolioPdf(
+  assets: ReconAssetRecord[],
+  scopeLabel?: string
+): Promise<void> {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const marginL = 16;
+  const contentW = pageW - marginL * 2;
+  const tableMargin = { top: 21, bottom: 21, left: marginL, right: marginL };
+
+  const now = new Date();
+  const shortDate = now.toLocaleDateString('es-ES', { year: 'numeric', month: 'short', day: '2-digit' });
+  const fullDate = now.toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' });
+  const reportId = `AR-VAULT-${now.toISOString().slice(0, 10).replace(/-/g, '')}`;
+  const stats = buildVaultAnalytics(assets);
+
+  // =========================================================================
+  // PAGE 1 — EXECUTIVE COVER & ECOSYSTEM RISK SUMMARY
+  // =========================================================================
+  const heroH = 98;
+  doc.setFillColor(...PALETTE.obsidian);
+  doc.rect(0, 0, pageW, heroH, 'F');
+
+  doc.setDrawColor(...PALETTE.navyMid);
+  doc.setLineWidth(0.35);
+  for (let i = 0; i < 6; i++) {
+    doc.line(pageW - 72 + i * 14, 0, pageW, 72 - i * 14);
+  }
+  doc.circle(pageW - 22, 26, 36, 'S');
+  doc.circle(pageW - 22, 26, 22, 'S');
+
+  doc.setFillColor(...PALETTE.sapphire);
+  doc.rect(0, heroH, pageW, 1.3, 'F');
+
+  drawBrandEmblem(doc, marginL, 14, 11, true);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.setTextColor(...PALETTE.white);
+  doc.text('AetherRecon', marginL + 14, 20.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...PALETTE.lightMuted);
+  doc.text('EASM · TPRM · Threat Intelligence', marginL + 14, 25.2);
+
+  doc.setDrawColor(217, 119, 6);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(pageW - marginL - 48, 14.5, 48, 7.5, 1, 1, 'S');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(251, 191, 36);
+  doc.text('TLP:AMBER  ·  CONFIDENCIAL', pageW - marginL - 24, 19.3, { align: 'center' });
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.4);
+  doc.setTextColor(...PALETTE.sapphireLight);
+  doc.text('INFORME CONSOLIDADO DE EXPOSICIÓN CIBERNÉTICA — BÓVEDA DE ACTIVOS', marginL, 43);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(21);
+  doc.setTextColor(...PALETTE.white);
+  doc.text('Exposición Cibernética en el', marginL, 54);
+  doc.text('Ecosistema de Activos y Terceros', marginL, 63);
+
+  doc.setFillColor(...PALETTE.navyMid);
+  doc.roundedRect(marginL, 71, contentW, 17, 1.5, 1.5, 'F');
+  doc.setDrawColor(56, 189, 248);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(marginL, 71, contentW, 17, 1.5, 1.5, 'S');
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.4);
+  doc.setTextColor(...PALETTE.lightMuted);
+  doc.text(
+    cleanPdfText(`ALCANCE DEL ANÁLISIS${scopeLabel ? ` (${scopeLabel})` : ' (BÓVEDA COMPLETA)'}`),
+    marginL + 5,
+    76.5
+  );
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(...PALETTE.white);
+  doc.text(
+    cleanPdfText(
+      `${stats.total} Activo(s)  ·  ${stats.domainCount} Dominio(s)  ·  ${stats.ipCount} IP(s)  ·  ${stats.countryBreakdown.length} País(es)`
+    ),
+    marginL + 5,
+    83.8
+  );
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...PALETTE.sapphireLight);
+  doc.text(shortDate, marginL + contentW - 5, 83.5, { align: 'right' });
+
+  // Executive Posture Hero Card + Grade Distribution
+  const cardY = 107;
+  const cardH = 54;
+  doc.setFillColor(...PALETTE.white);
+  doc.setDrawColor(...PALETTE.borderMid);
+  doc.setLineWidth(0.35);
+  doc.roundedRect(marginL, cardY, contentW, cardH, 2, 2, 'FD');
+
+  const splitX = marginL + contentW * 0.65;
+  doc.setDrawColor(...PALETTE.hairline);
+  doc.setLineWidth(0.3);
+  doc.line(splitX, cardY + 6, splitX, cardY + cardH - 6);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...PALETTE.sapphire);
+  doc.text('DISTRIBUCIÓN DE CALIFICACIONES (A - F)', marginL + 6, cardY + 8.5);
+
+  // Native A-F vertical bar chart inside hero card
+  const chartBaseY = cardY + 41;
+  const maxBarH = 22;
+  const maxGradeCount = Math.max(1, ...stats.gradeDist.map((g) => g.count));
+  const barSlotW = (splitX - marginL - 14) / 5;
+
+  stats.gradeDist.forEach((gd, idx) => {
+    const bx = marginL + 8 + idx * barSlotW;
+    const bw = Math.min(13, barSlotW - 5);
+    const bh = gd.count > 0 ? Math.max(2.2, (gd.count / maxGradeCount) * maxBarH) : 1;
+    const fill = gradeFillRgb(gd.grade);
+
+    doc.setFillColor(...fill);
+    doc.roundedRect(bx, chartBaseY - bh, bw, bh, 0.8, 0.8, 'F');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(`${gd.pct}% (${gd.count})`, bx + bw / 2, chartBaseY - bh - 1.8, { align: 'center' });
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.2);
+    doc.setTextColor(...fill);
+    doc.text(gd.grade, bx + bw / 2, chartBaseY + 4.8, { align: 'center' });
+  });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.2);
+  doc.setTextColor(...PALETTE.muted);
+  doc.text(
+    cleanPdfText(
+      `Veredictos: ${stats.cleanAssets.length} Limpio(s) · ${stats.suspiciousAssets.length} Sospechoso(s) · ${stats.compromisedAssets.length} Comprometido(s)`
+    ),
+    marginL + 6,
+    cardY + 50.5
+  );
+
+  // Right gauge inside hero card
+  const gaugeCx = splitX + (marginL + contentW - splitX) / 2;
+  drawExecutiveScoreGauge(doc, gaugeCx, cardY + 25, 16, stats.avgScore, stats.consolidatedGrade);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.3);
+  doc.setTextColor(...scoreColorRgb(stats.avgScore));
+  doc.text(postureLabel(stats.avgScore), gaugeCx, cardY + 47.8, { align: 'center' });
+
+  // 6 Real KPI Cards
+  const kpiY = 167;
+  const kpiGap = 3;
+  const kpiW = (contentW - kpiGap * 5) / 6;
+  const kpiH = 23;
+  const kpiItems: Array<{ label: string; value: string; sub: string; accent: RGB }> = [
+    { label: 'Activos', value: String(stats.total), sub: `${stats.domainCount} dom · ${stats.ipCount} IP`, accent: PALETTE.sapphire },
+    { label: 'Grado D o F', value: String(stats.lowGradeAssets.length), sub: `${stats.lowGradePct}% del total`, accent: stats.lowGradeAssets.length > 0 ? PALETTE.crimson : PALETTE.emerald },
+    { label: 'CVEs / KEV', value: `${stats.aggregatedCves.length}`, sub: `${stats.uniqueKevCount} KEV activas`, accent: stats.uniqueKevCount > 0 ? PALETTE.crimson : stats.aggregatedCves.length > 0 ? PALETTE.amber : PALETTE.emerald },
+    { label: 'Puertos Ab.', value: String(stats.totalOpenPorts), sub: `${stats.totalCriticalOpenPorts} alto/crít.`, accent: stats.totalCriticalOpenPorts > 0 ? PALETTE.crimson : PALETTE.sky },
+    { label: 'Dark Web', value: String(stats.totalDarkWebEmployees), sub: `${stats.totalBreaches} brechas`, accent: stats.totalDarkWebEmployees > 0 || stats.totalBreaches > 0 ? PALETTE.orange : PALETTE.emerald },
+    { label: 'IOCs / Comp.', value: String(stats.totalIocs), sub: `${stats.compromisedAssets.length} compromet.`, accent: stats.compromisedAssets.length > 0 ? PALETTE.crimson : stats.totalIocs > 0 ? PALETTE.amber : PALETTE.emerald },
+  ];
+
+  kpiItems.forEach((item, idx) => {
+    const x = marginL + idx * (kpiW + kpiGap);
+    doc.setFillColor(...PALETTE.iceSurface);
+    doc.setDrawColor(...PALETTE.hairline);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(x, kpiY, kpiW, kpiH, 1.5, 1.5, 'FD');
+    doc.setFillColor(...item.accent);
+    doc.rect(x + 0.4, kpiY, kpiW - 0.8, 1.1, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13);
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(item.value, x + kpiW / 2, kpiY + 11, { align: 'center' });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.4);
+    doc.setTextColor(...PALETTE.graphite);
+    doc.text(item.label, x + kpiW / 2, kpiY + 16.2, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.8);
+    doc.setTextColor(...(item.accent === PALETTE.crimson ? PALETTE.crimson : PALETTE.muted));
+    doc.text(cleanPdfText(item.sub).slice(0, 18), x + kpiW / 2, kpiY + 20.2, { align: 'center' });
+  });
+
+  // Executive Conclusion Banner (like Slide 7)
+  const concY = 196;
+  const concText = cleanPdfText(
+    stats.lowGradeAssets.length > 0 || stats.uniqueKevCount > 0 || stats.compromisedAssets.length > 0
+      ? `Conclusión Ejecutiva: ${stats.lowGradeAssets.length} de ${stats.total} activo(s) (${stats.lowGradePct}%) presentan calificación D o F. Se identificaron ${stats.uniqueKevCount} vulnerabilidad(es) CISA KEV activamente explotada(s) en ${stats.assetsWithKevCount} activo(s), ${stats.totalCriticalOpenPorts} puerto(s) abierto(s) confirmado(s) de alto riesgo y ${stats.compromisedAssets.length} activo(s) con veredicto Comprometido. Se recomienda priorizar remediación inmediata sobre los eslabones críticos del ecosistema.`
+      : `Conclusión Ejecutiva: El ecosistema monitoreado (${stats.total} activo(s)) mantiene una postura promedio de ${stats.avgScore}/100 (Grado ${stats.consolidatedGrade}) sin vulnerabilidades CISA KEV activas ni activos comprometidos. Continuar monitoreo continuo de superficie (Drift), expiración TLS/RDAP y endurecimiento preventivo de cabeceras HTTP y autenticación de correo.`
+  );
+  const concLines = doc.splitTextToSize(concText, contentW - 10);
+  const concH = Math.max(18, concLines.length * 4.1 + 7);
+  doc.setFillColor(...PALETTE.obsidian);
+  doc.roundedRect(marginL, concY, contentW, concH, 1.8, 1.8, 'F');
+  doc.setFillColor(...(stats.uniqueKevCount > 0 || stats.compromisedAssets.length > 0 ? PALETTE.crimson : PALETTE.sapphire));
+  doc.rect(marginL, concY, 2.2, concH, 'F');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(...PALETTE.white);
+  doc.text(concLines, marginL + 6, concY + 6.2);
+
+  // 4 Impact Dimensions Strip (Operativo, Financiero, Regulatorio, Reputacional — Slide 3 best practice)
+  const impY = concY + concH + 6;
+  const impGap = 3.2;
+  const impW = (contentW - impGap * 3) / 4;
+  const impH = 26;
+  const impacts = [
+    {
+      title: 'Impacto Operativo',
+      desc: 'Interrupción de servicios críticos, portales digitales y continuidad operativa.',
+      accent: PALETTE.sapphire,
+    },
+    {
+      title: 'Impacto Financiero',
+      desc: 'Fraude, respuesta a incidentes, recuperación forense y pérdida de ingresos.',
+      accent: PALETTE.amber,
+    },
+    {
+      title: 'Impacto Regulatorio',
+      desc: 'Observaciones de auditoría e incumplimiento en ISO 27001, NIST CSF y PCI-DSS.',
+      accent: PALETTE.orange,
+    },
+    {
+      title: 'Impacto Reputacional',
+      desc: 'Pérdida de confianza de clientes y exposición por filtraciones en terceros.',
+      accent: PALETTE.crimson,
+    },
+  ];
+  impacts.forEach((imp, idx) => {
+    const x = marginL + idx * (impW + impGap);
+    doc.setFillColor(...PALETTE.iceSurface);
+    doc.setDrawColor(...PALETTE.hairline);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(x, impY, impW, impH, 1.5, 1.5, 'FD');
+    doc.setFillColor(...imp.accent);
+    doc.rect(x + 0.5, impY, impW - 1, 1, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    doc.setTextColor(...PALETTE.slateInk);
+    doc.text(imp.title, x + 3.2, impY + 6.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.6);
+    doc.setTextColor(...PALETTE.muted);
+    const lines = doc.splitTextToSize(imp.desc, impW - 6.4);
+    doc.text(lines, x + 3.2, impY + 11.2);
+  });
+
+  // Cover Footer
+  doc.setDrawColor(...PALETTE.hairline);
+  doc.setLineWidth(0.3);
+  doc.line(marginL, pageH - 22, marginL + contentW, pageH - 22);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(...PALETTE.slateInk);
+  doc.text('AetherRecon Enterprise Platform', marginL, pageH - 16);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.6);
+  doc.setTextColor(...PALETTE.muted);
+  doc.text('EASM · TPRM · Threat Intelligence', marginL, pageH - 11.5);
+  doc.text(
+    cleanPdfText(`Emitido: ${fullDate} · Basado en telemetría OSINT real y verificación activa.`),
+    pageW - marginL,
+    pageH - 13.5,
+    { align: 'right' }
+  );
+
+  // =========================================================================
+  // PAGE 2 — 01. SCORE + HUELLA DIGITAL DEL PORTAFOLIO COMPLETO (Slides 8-9)
+  // =========================================================================
+  doc.addPage();
+  let y = 24;
+  y = drawSectionHeading(
+    doc,
+    '01',
+    'Score y Huella Digital del Portafolio de Activos',
+    'Clasificación completa A-F basada en evaluación de 10 factores, verificación activa de puertos e inteligencia OSINT',
+    y,
+    marginL,
+    contentW
+  );
+
+  autoTable(doc, {
+    startY: y,
+    margin: tableMargin,
+    head: [['#', 'Activo / Objetivo', 'Etiqueta', 'País / IP', 'Calif.', 'Veredicto', 'Subdom.', 'Puertos', 'CVEs (KEV)', 'IOCs']],
+    body: stats.rankedBestToWorst.map((a, idx) => {
+      const kev = (a.payload?.cveIntel || []).filter((c) => c.inCisaKev).length;
+      return [
+        String(idx + 1),
+        cleanPdfText(a.target),
+        cleanPdfText(a.ownershipTag),
+        cleanPdfText(`${a.countryCode || 'N/D'} · ${a.primaryIp || 'N/D'}`),
+        `${a.riskGrade} · ${a.riskScore}`,
+        cleanPdfText(a.threatVerdict),
+        String(a.subdomainCount),
+        String(a.openPortsCount),
+        kev > 0 ? `${a.cveCount} (${kev} KEV)` : String(a.cveCount),
+        String(a.iocCount),
+      ];
+    }),
+    theme: 'grid',
+    styles: { fontSize: 7.1, cellPadding: 2.1, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+    headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold', fontSize: 7.2 },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    columnStyles: {
+      0: { cellWidth: 7, halign: 'center' },
+      1: { cellWidth: 37, fontStyle: 'bold' },
+      2: { cellWidth: 16 },
+      3: { cellWidth: 28 },
+      4: { cellWidth: 17, halign: 'center', fontStyle: 'bold' },
+      5: { cellWidth: 20, fontStyle: 'bold' },
+      6: { cellWidth: 13, halign: 'right' },
+      7: { cellWidth: 13, halign: 'right' },
+      8: { cellWidth: 17, halign: 'right' },
+      9: { cellWidth: 10, halign: 'right' },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body') {
+        const asset = stats.rankedBestToWorst[data.row.index];
+        if (data.column.index === 4 && asset) {
+          data.cell.styles.fillColor = gradeFillRgb(asset.riskGrade);
+          data.cell.styles.textColor = PALETTE.white;
+        }
+        if (data.column.index === 5) {
+          data.cell.styles.textColor = severityColorRgb(String(data.cell.raw || ''));
+        }
+        if (data.column.index === 8 && String(data.cell.raw || '').includes('KEV')) {
+          data.cell.styles.textColor = PALETTE.crimson;
+          data.cell.styles.fontStyle = 'bold';
+        }
+      }
+    },
+  });
+
+  // =========================================================================
+  // SECTION 02 — COMPARATIVA DE FACTORES EN ACTIVOS DE MENOR SCORE (Slide 10)
+  // =========================================================================
+  const worstWithFactors = stats.rankedWorstFirst
+    .filter((a) => (a.payload?.factors?.length ?? 0) > 0)
+    .slice(0, 6);
+
+  if (worstWithFactors.length > 0) {
+    doc.addPage();
+    y = 24;
+    y = drawSectionHeading(
+      doc,
+      '02',
+      'Matriz Comparativa de 10 Factores (Activos de Mayor Riesgo)',
+      'Desglose paralelo de los activos con calificación más baja para identificar brechas estructurales prioritarias',
+      y,
+      marginL,
+      contentW
+    );
+
+    const refFactors = worstWithFactors[0].payload!.factors;
+    const matrixHead = [
+      'Factor de Seguridad (Peso)',
+      ...worstWithFactors.map((a) => cleanPdfText(`${a.target.slice(0, 16)}\n${a.riskGrade} · ${a.riskScore}`)),
+    ];
+
+    const matrixBody: string[][] = refFactors.map((rf) => [
+      cleanPdfText(`${rf.name} (${rf.weight}%)`),
+      ...worstWithFactors.map((a) => {
+        const f = a.payload?.factors.find((x) => x.key === rf.key || x.id === rf.id);
+        if (!f) return 'N/D';
+        return `${gradeFromPortfolioScore(f.score)} · ${f.score}`;
+      }),
+    ]);
+
+    matrixBody.push(
+      [
+        'Puertos Abiertos Confirmados',
+        ...worstWithFactors.map((a) => String(a.openPortsCount)),
+      ],
+      [
+        'CVEs Detectadas / CISA KEV',
+        ...worstWithFactors.map((a) => {
+          const kev = (a.payload?.cveIntel || []).filter((c) => c.inCisaKev).length;
+          return kev > 0 ? `${a.cveCount} (${kev} KEV)` : String(a.cveCount);
+        }),
+      ],
+      [
+        'Dark Web (Empleados / Brechas)',
+        ...worstWithFactors.map((a) => {
+          const emp = a.payload?.darkWebIntel?.employeesCompromised || 0;
+          const br = a.payload?.breaches?.breachCount || 0;
+          return `${emp} / ${br}`;
+        }),
+      ],
+      [
+        'IOCs Correlacionados',
+        ...worstWithFactors.map((a) => String(a.iocCount)),
+      ]
+    );
+
+    autoTable(doc, {
+      startY: y,
+      margin: tableMargin,
+      head: [matrixHead],
+      body: matrixBody,
+      theme: 'grid',
+      styles: { fontSize: 7.2, cellPadding: 2.3, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+      headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold', fontSize: 7, halign: 'center' },
+      alternateRowStyles: { fillColor: PALETTE.iceSurface },
+      columnStyles: {
+        0: { cellWidth: 48, fontStyle: 'bold', halign: 'left' },
+      },
+      didParseCell: (data) => {
+        if (data.section === 'body' && data.column.index > 0) {
+          data.cell.styles.halign = 'center';
+          const raw = String(data.cell.raw || '');
+          const m = /^([ABCDF])\s·\s(\d+)$/.exec(raw);
+          if (m) {
+            const scoreVal = Number(m[2]);
+            data.cell.styles.textColor = scoreColorRgb(scoreVal);
+            data.cell.styles.fillColor = scoreTintRgb(scoreVal);
+            data.cell.styles.fontStyle = 'bold';
+          } else if (raw.includes('KEV')) {
+            data.cell.styles.textColor = PALETTE.crimson;
+            data.cell.styles.fontStyle = 'bold';
+          }
+        }
+      },
+    });
+    y = getLastTableY(doc, y + 60) + 8;
+  }
+
+  // =========================================================================
+  // SECTION 03 — VULNERABILIDADES EXPLOTABLES EN EL ECOSISTEMA (Slides 12-13)
+  // =========================================================================
+  y = ensurePageSpace(doc, y, 85);
+  y = drawSectionHeading(
+    doc,
+    '03',
+    'Vulnerabilidades Explotables en el Ecosistema (CISA KEV & EPSS)',
+    'Exposición real a CVEs en servicios externos, priorizando vulnerabilidades bajo explotación activa confirmada',
+    y,
+    marginL,
+    contentW
+  );
+
+  // 4 Real Vulnerability KPI boxes
+  const vKpiGap = 3.2;
+  const vKpiW = (contentW - vKpiGap * 3) / 4;
+  const vKpiH = 18;
+  const vKpis: Array<{ val: string; lbl: string; color: RGB }> = [
+    { val: String(stats.uniqueKevCount), lbl: 'CVEs CISA KEV activas', color: stats.uniqueKevCount > 0 ? PALETTE.crimson : PALETTE.emerald },
+    { val: `${stats.assetCveBreakdown.length}/${stats.total}`, lbl: 'Activos con CVEs', color: stats.assetCveBreakdown.length > 0 ? PALETTE.sapphire : PALETTE.emerald },
+    { val: String(stats.aggregatedCves.length), lbl: 'CVEs únicas detectadas', color: PALETTE.slateInk },
+    { val: String(stats.highEpssCount), lbl: 'EPSS alto (>=40%)', color: stats.highEpssCount > 0 ? PALETTE.amber : PALETTE.emerald },
+  ];
+  vKpis.forEach((item, idx) => {
+    const x = marginL + idx * (vKpiW + vKpiGap);
+    doc.setFillColor(...PALETTE.iceSurface);
+    doc.setDrawColor(...PALETTE.hairline);
+    doc.roundedRect(x, y, vKpiW, vKpiH, 1.4, 1.4, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13);
+    doc.setTextColor(...item.color);
+    doc.text(item.val, x + vKpiW / 2, y + 8.5, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.6);
+    doc.setTextColor(...PALETTE.muted);
+    doc.text(item.lbl, x + vKpiW / 2, y + 14.5, { align: 'center' });
+  });
+  y += vKpiH + 6;
+
+  // Stacked horizontal bar chart of top affected assets (Slide 12 visual)
+  const topCveAssets = stats.assetCveBreakdown.slice(0, 8);
+  if (topCveAssets.length > 0) {
+    y = ensurePageSpace(doc, y, topCveAssets.length * 7.5 + 18);
+    y = drawSubHeading(doc, '3.1 Distribución de CVEs por Activo (KEV Activas vs. Otras CVEs)', y, marginL);
+
+    // Legend
+    doc.setFillColor(...PALETTE.crimson);
+    doc.rect(marginL, y, 3, 3, 'F');
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(...PALETTE.graphite);
+    doc.text('CISA KEV (Explotación Activa)', marginL + 4.5, y + 2.5);
+    doc.setFillColor(...PALETTE.amber);
+    doc.rect(marginL + 52, y, 3, 3, 'F');
+    doc.text('Otras CVEs Detectadas', marginL + 56.5, y + 2.5);
+    y += 6;
+
+    const maxCves = Math.max(1, ...topCveAssets.map((a) => a.totalCves));
+    const labelW = 46;
+    const trackW = contentW - labelW - 14;
+
+    for (const item of topCveAssets) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.4);
+      doc.setTextColor(...PALETTE.slateInk);
+      doc.text(cleanPdfText(`${item.target.slice(0, 22)} (${item.grade})`), marginL, y + 4);
+
+      const barX = marginL + labelW;
+      const totalBarW = Math.max(4, (item.totalCves / maxCves) * trackW);
+      const kevW = item.kevCount > 0 ? Math.max(3, (item.kevCount / item.totalCves) * totalBarW) : 0;
+      const otherW = Math.max(0, totalBarW - kevW);
+
+      doc.setFillColor(...PALETTE.surfaceAlt);
+      doc.rect(barX, y + 0.5, trackW, 4.6, 'F');
+
+      if (kevW > 0) {
+        doc.setFillColor(...PALETTE.crimson);
+        doc.rect(barX, y + 0.5, kevW, 4.6, 'F');
+      }
+      if (otherW > 0) {
+        doc.setFillColor(...PALETTE.amber);
+        doc.rect(barX + kevW, y + 0.5, otherW, 4.6, 'F');
+      }
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      doc.setTextColor(...PALETTE.graphite);
+      doc.text(
+        item.kevCount > 0 ? `${item.kevCount} KEV / ${item.totalCves}` : String(item.totalCves),
+        barX + trackW + 2,
+        y + 4
+      );
+      y += 7;
+    }
+    y += 4;
+  }
+
+  // Top Ecosystem CVEs table (Slide 13)
+  y = ensurePageSpace(doc, y, 36);
+  y = drawSubHeading(doc, '3.2 Vulnerabilidades Más Relevantes y Compartidas en el Ecosistema', y, marginL);
+  autoTable(doc, {
+    startY: y,
+    margin: tableMargin,
+    head: [['CVE', 'CISA KEV', 'EPSS', 'Activos', 'Descripción e Impacto Potencial']],
+    body: stats.aggregatedCves.length
+      ? stats.aggregatedCves.slice(0, 15).map((c) => [
+          c.cveId,
+          c.inCisaKev ? 'SI (Activa)' : 'No',
+          c.maxEpss !== null ? `${(c.maxEpss * 100).toFixed(1)}%` : 'N/D',
+          `${c.affectedAssets.length} (${cleanPdfText(c.affectedAssets.slice(0, 2).join(', '))}${c.affectedAssets.length > 2 ? '...' : ''})`,
+          cleanPdfText(c.impactSummary),
+        ])
+      : [['Sin CVEs', '-', '-', '0', 'No se detectaron vulnerabilidades CVE conocidas en los activos de la bóveda.']],
+    theme: 'grid',
+    styles: { fontSize: 7.2, cellPadding: 2.2, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+    headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold', fontSize: 7.3 },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    columnStyles: {
+      0: { cellWidth: 27, fontStyle: 'bold' },
+      1: { cellWidth: 19, halign: 'center' },
+      2: { cellWidth: 14, halign: 'right' },
+      3: { cellWidth: 38 },
+      4: { cellWidth: 80 },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 1 && String(data.cell.raw || '').startsWith('SI')) {
+        data.cell.styles.textColor = PALETTE.crimson;
+        data.cell.styles.fontStyle = 'bold';
+      }
+    },
+  });
+  y = getLastTableY(doc, y + 30) + 6;
+
+  if (stats.sharedCvesCount > 0) {
+    y = ensurePageSpace(doc, y, 16);
+    doc.setFillColor(...PALETTE.obsidian);
+    doc.roundedRect(marginL, y, contentW, 13, 1.5, 1.5, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    doc.setTextColor(...PALETTE.sapphireLight);
+    doc.text('RIESGO SISTÉMICO COMPARTIDO:', marginL + 4.5, y + 5.2);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(...PALETTE.white);
+    doc.text(
+      cleanPdfText(
+        `Se detectaron ${stats.sharedCvesCount} CVE(s) repetidas en múltiples activos del portafolio: un mismo exploit puede impactar varios activos o proveedores simultáneamente.`
+      ),
+      marginL + 4.5,
+      y + 10
+    );
+    y += 18;
+  }
+
+  // =========================================================================
+  // SECTION 04 — CONCENTRACIÓN DE RIESGO, HALLAZGOS PREVALENTES & GEOGRAFÍA (Slides 14-17)
+  // =========================================================================
+  y = ensurePageSpace(doc, y, 65);
+  y = drawSectionHeading(
+    doc,
+    '04',
+    'Concentración de Riesgo, Hallazgos Prevalentes y Huella Geográfica',
+    'Priorización de activos con mayor exposición, patrones sistémicos repetidos y distribución por país',
+    y,
+    marginL,
+    contentW
+  );
+
+  // 4.1 Dónde se concentra el riesgo (Slide 14)
+  const riskFocusAssets = stats.rankedWorstFirst
+    .filter(
+      (a) =>
+        a.riskGrade === 'D' ||
+        a.riskGrade === 'F' ||
+        a.threatVerdict !== 'Limpio' ||
+        (a.payload?.cveIntel || []).some((c) => c.inCisaKev)
+    )
+    .slice(0, 12);
+
+  y = drawSubHeading(doc, '4.1 Dónde se Concentra el Riesgo en la Bóveda', y, marginL);
+  autoTable(doc, {
+    startY: y,
+    margin: tableMargin,
+    head: [['Activo', 'Etiqueta', 'Calif.', 'País / Organización', 'Puertos Crít.', 'KEV / CVEs', 'Dark Web / IOCs', 'Impacto']],
+    body: riskFocusAssets.length
+      ? riskFocusAssets.map((a) => {
+          const kev = (a.payload?.cveIntel || []).filter((c) => c.inCisaKev).length;
+          const critP = (a.payload?.shodan?.ports || []).filter(
+            (pt) => (!pt.state || pt.state === 'Abierto') && (pt.risk === 'Crítico' || pt.risk === 'Alto')
+          ).length;
+          const dwEmp = a.payload?.darkWebIntel?.employeesCompromised || 0;
+          const impact =
+            a.riskGrade === 'F' || a.threatVerdict === 'Comprometido' || kev > 0
+              ? 'Crítico'
+              : a.riskGrade === 'D' || critP > 0
+                ? 'Alto'
+                : 'Medio';
+          return [
+            cleanPdfText(a.target),
+            cleanPdfText(a.ownershipTag),
+            `${a.riskGrade} · ${a.riskScore}`,
+            cleanPdfText(`${a.countryCode || 'N/D'} · ${(a.org || a.countryName || 'N/D').slice(0, 22)}`),
+            String(critP),
+            kev > 0 ? `${kev} KEV / ${a.cveCount}` : String(a.cveCount),
+            `${dwEmp} emp / ${a.iocCount} IOC`,
+            impact,
+          ];
+        })
+      : [['Sin concentración crítica', '-', '-', 'Todos los activos se encuentran en grado A, B o C sin alertas críticas.', '0', '0', '0', 'Bajo']],
+    theme: 'grid',
+    styles: { fontSize: 7.2, cellPadding: 2.2, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+    headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold', fontSize: 7.3 },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 7) {
+        data.cell.styles.textColor = severityColorRgb(String(data.cell.raw || ''));
+        data.cell.styles.fontStyle = 'bold';
+      }
+      if (data.section === 'body' && data.column.index === 2 && riskFocusAssets[data.row.index]) {
+        data.cell.styles.textColor = scoreColorRgb(riskFocusAssets[data.row.index].riskScore);
+        data.cell.styles.fontStyle = 'bold';
+      }
+    },
+  });
+  y = getLastTableY(doc, y + 32) + 8;
+
+  // 4.2 Hallazgos Más Prevalentes (Slide 15-16 horizontal bar chart)
+  const topIssues = stats.prevalentIssues.slice(0, 10);
+  if (topIssues.length > 0) {
+    y = ensurePageSpace(doc, y, topIssues.length * 7.8 + 16);
+    y = drawSubHeading(doc, '4.2 Hallazgos Más Prevalentes en el Portafolio (% de Activos Afectados)', y, marginL);
+
+    const lblW = 86;
+    const barW = contentW - lblW - 22;
+    for (const iss of topIssues) {
+      const col = iss.severity === 'Crítico' ? PALETTE.crimson : iss.severity === 'Alto' ? PALETTE.orange : PALETTE.sapphire;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.2);
+      doc.setTextColor(...PALETTE.slateInk);
+      doc.text(cleanPdfText(iss.label).slice(0, 52), marginL, y + 3.8);
+
+      const bx = marginL + lblW;
+      doc.setFillColor(...PALETTE.surfaceAlt);
+      doc.roundedRect(bx, y + 0.6, barW, 4.2, 0.8, 0.8, 'F');
+      const fillW = Math.max(2.5, (iss.pct / 100) * barW);
+      doc.setFillColor(...col);
+      doc.roundedRect(bx, y + 0.6, fillW, 4.2, 0.8, 0.8, 'F');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.1);
+      doc.setTextColor(...col);
+      doc.text(`${iss.pct}% (${iss.count})`, bx + barW + 2.5, y + 3.8);
+      y += 6.8;
+    }
+    y += 5;
+  }
+
+  // 4.3 Huella Geográfica por País
+  y = ensurePageSpace(doc, y, 36);
+  y = drawSubHeading(doc, '4.3 Distribución Geográfica de la Superficie Monitoreada', y, marginL);
+  autoTable(doc, {
+    startY: y,
+    margin: tableMargin,
+    head: [['País', 'ISO', 'Activos', '% Portafolio', 'Puntaje Promedio', 'Activos Grado D/F']],
+    body: stats.countryBreakdown.map((c) => [
+      cleanPdfText(c.name),
+      c.code,
+      String(c.count),
+      `${c.pct}%`,
+      `${c.avgScore}/100 (${gradeFromPortfolioScore(c.avgScore)})`,
+      String(c.lowGrade),
+    ]),
+    theme: 'grid',
+    styles: { fontSize: 7.4, cellPadding: 2.2, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+    headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+  });
+  y = getLastTableY(doc, y + 28) + 8;
+
+  // =========================================================================
+  // SECTION 05 — PUERTOS CRÍTICOS VERIFICADOS, DARK WEB Y CUMPLIMIENTO GRC
+  // =========================================================================
+  y = ensurePageSpace(doc, y, 60);
+  y = drawSectionHeading(
+    doc,
+    '05',
+    'Puertos Abiertos Críticos, Dark Web y Cumplimiento GRC Consolidado',
+    'Servicios expuestos confirmados en vivo (excluyendo filtrados/cerrados), fugas Dark Web y postura normativa',
+    y,
+    marginL,
+    contentW
+  );
+
+  y = drawSubHeading(doc, '5.1 Puertos de Riesgo Alto/Crítico Confirmados Abiertos', y, marginL);
+  autoTable(doc, {
+    startY: y,
+    margin: tableMargin,
+    head: [['Activo', 'IP', 'Puerto', 'Servicio', 'Estado', 'Riesgo', 'Banner / Verificación']],
+    body: stats.openCriticalPortsRows.length
+      ? stats.openCriticalPortsRows.slice(0, 20).map((r) => [
+          cleanPdfText(r.target),
+          r.ip,
+          String(r.port),
+          cleanPdfText(r.service),
+          r.state,
+          r.risk,
+          cleanPdfText(r.banner ? `${r.banner} (${r.source})` : r.source),
+        ])
+      : [['Sin hallazgos', '-', '-', '-', 'OK', 'Info', 'No se confirmaron puertos abiertos de riesgo alto o crítico en los activos evaluados.']],
+    theme: 'grid',
+    styles: { fontSize: 7.2, cellPadding: 2.1, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+    headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 5) {
+        data.cell.styles.textColor = severityColorRgb(String(data.cell.raw || ''));
+        data.cell.styles.fontStyle = 'bold';
+      }
+    },
+  });
+  y = getLastTableY(doc, y + 26) + 8;
+
+  // 5.2 Cumplimiento consolidado 4 marcos
+  y = ensurePageSpace(doc, y, 36);
+  y = drawSubHeading(doc, '5.2 Cumplimiento Consolidado por Marco Normativo (ISO 27001, NIST CSF, SOC 2, PCI-DSS)', y, marginL);
+  autoTable(doc, {
+    startY: y,
+    margin: tableMargin,
+    head: [['Marco Normativo', 'Promedio Portafolio', 'Controles en Cumplimiento', 'Estado Consolidado']],
+    body: stats.compliance.byFramework.map((f) => [
+      f.fw,
+      f.totalControls > 0 ? `${f.avg}%` : 'N/D',
+      f.totalControls > 0 ? `${f.passCount} / ${f.totalControls}` : 'Sin evaluación',
+      f.totalControls === 0 ? 'Pendiente' : f.avg >= 80 ? 'Cumple' : f.avg >= 60 ? 'Parcial' : 'No Cumple',
+    ]),
+    theme: 'grid',
+    styles: { fontSize: 7.6, cellPadding: 2.4, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+    headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 3) {
+        data.cell.styles.textColor = severityColorRgb(String(data.cell.raw || ''));
+        data.cell.styles.fontStyle = 'bold';
+      }
+    },
+  });
+  y = getLastTableY(doc, y + 26) + 8;
+
+  // =========================================================================
+  // SECTION 06 — CADENA DE ATAQUE Y HOJA DE RUTA DE REMEDIACIÓN SLA (Slides 19-20)
+  // =========================================================================
+  y = ensurePageSpace(doc, y, 78);
+  y = drawSectionHeading(
+    doc,
+    '06',
+    'Cadena de Exposición y Hoja de Ruta Estratégica de Remediación',
+    'Ruptura temprana de la cadena de ataque en terceros y plan priorizado por SLA',
+    y,
+    marginL,
+    contentW
+  );
+
+  // 4-step Kill-Chain diagram (like Slide 19)
+  const stepGap = 4;
+  const stepW = (contentW - stepGap * 3) / 4;
+  const stepH = 24;
+  const chainSteps = [
+    { num: '1. Reconocimiento', desc: 'Atacantes detectan puertos críticos o CVEs KEV sin parchar.', dark: false },
+    { num: '2. Explotación', desc: 'Compromiso inicial del servidor, VPN o aplicación expuesta.', dark: false },
+    { num: '3. Movimiento', desc: 'Abuso de integraciones, credenciales filtradas o accesos de confianza.', dark: false },
+    { num: '4. Impacto', desc: 'Robo de datos, fraude o ransomware sobre la operación central.', dark: true },
+  ];
+  chainSteps.forEach((st, idx) => {
+    const x = marginL + idx * (stepW + stepGap);
+    doc.setFillColor(...(st.dark ? PALETTE.obsidian : PALETTE.iceSurface));
+    doc.setDrawColor(...(st.dark ? PALETTE.crimson : PALETTE.borderMid));
+    doc.setLineWidth(0.3);
+    doc.roundedRect(x, y, stepW, stepH, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    doc.setTextColor(...(st.dark ? PALETTE.white : PALETTE.sapphire));
+    doc.text(st.num, x + 3, y + 6.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.6);
+    doc.setTextColor(...(st.dark ? PALETTE.lightMuted : PALETTE.graphite));
+    doc.text(doc.splitTextToSize(st.desc, stepW - 6), x + 3, y + 11.2);
+    if (idx < 3) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(...PALETTE.sapphire);
+      doc.text('->', x + stepW + 0.6, y + stepH / 2 + 1);
+    }
+  });
+  y += stepH + 7;
+
+  // Consolidated Roadmap derived from REAL portfolio findings
+  const roadmapRows: string[][] = [];
+  if (stats.uniqueKevCount > 0 || stats.compromisedAssets.length > 0) {
+    roadmapRows.push([
+      'Inmediata',
+      '24 - 72 horas',
+      'Contención KEV y Activos Comprometidos',
+      cleanPdfText(
+        `${stats.uniqueKevCount} CVE(s) CISA KEV en ${stats.assetsWithKevCount} activo(s) y ${stats.compromisedAssets.length} activo(s) con veredicto Comprometido.`
+      ),
+      'Aplicar parches de emergencia / virtual patching en WAF, aislar indicadores comprometidos y solicitar evidencia de cierre al responsable/tercero.',
+    ]);
+  }
+  if (stats.totalCriticalOpenPorts > 0 || stats.totalTakeovers > 0) {
+    roadmapRows.push([
+      'Alta',
+      '7 días',
+      'Superficie de Red y Subdominios',
+      cleanPdfText(
+        `${stats.totalCriticalOpenPorts} puerto(s) abierto(s) confirmado(s) de riesgo alto/crítico y ${stats.totalTakeovers} riesgo(s) de Subdomain Takeover.`
+      ),
+      'Restringir servicios administrativos/BD detrás de VPN/Zero-Trust con ACLs estrictas y eliminar registros CNAME colgantes.',
+    ]);
+  }
+  if (stats.totalDarkWebEmployees > 0 || stats.totalBreaches > 0) {
+    roadmapRows.push([
+      'Alta',
+      '7 - 14 días',
+      'Identidad y Dark Web',
+      cleanPdfText(
+        `${stats.totalDarkWebEmployees} empleado(s) expuesto(s) en infostealers y ${stats.totalBreaches} brecha(s) históricas en ${stats.assetsWithDarkWeb} activo(s).`
+      ),
+      'Forzar rotación de credenciales, revocar tokens de sesión activos y exigir MFA resistente a phishing (FIDO2/WebAuthn).',
+    ]);
+  }
+  const dmarcIssue = stats.prevalentIssues.find((i) => i.key === 'dmarc');
+  const cspIssue = stats.prevalentIssues.find((i) => i.key === 'csp');
+  if (dmarcIssue || cspIssue) {
+    roadmapRows.push([
+      'Media',
+      '14 - 30 días',
+      'Endurecimiento Web y Correo',
+      cleanPdfText(
+        `${dmarcIssue ? `DMARC débil/ausente en ${dmarcIssue.count} activo(s) (${dmarcIssue.pct}%)` : ''}${dmarcIssue && cspIssue ? '; ' : ''}${cspIssue ? `CSP ausente en ${cspIssue.count} activo(s) (${cspIssue.pct}%)` : ''}.`
+      ),
+      'Migrar DMARC hacia p=quarantine/reject con SPF -all y DKIM; desplegar HSTS, CSP y X-Content-Type-Options desde proxy/WAF.',
+    ]);
+  }
+  roadmapRows.push([
+    'Preventiva',
+    'Continuo (30-60d)',
+    'Gobierno EASM & TPRM',
+    cleanPdfText(`Monitoreo continuo sobre ${stats.total} activo(s) y seguimiento de ${stats.lowGradeAssets.length} activo(s) en calificación D/F.`),
+    'Programar re-escaneos periódicos para detección de Drift, validar DNSSEC/Transfer Lock/RPKI y formalizar acuerdos SLA con terceros.',
+  ]);
+
+  autoTable(doc, {
+    startY: y,
+    margin: tableMargin,
+    head: [['Prioridad', 'SLA', 'Frente de Acción', 'Evidencia Real del Portafolio', 'Acción Recomendada']],
+    body: roadmapRows,
+    theme: 'grid',
+    styles: { fontSize: 7.2, cellPadding: 2.3, textColor: PALETTE.slateInk, lineColor: PALETTE.hairline, lineWidth: 0.2 },
+    headStyles: { fillColor: PALETTE.obsidian, textColor: PALETTE.white, fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: PALETTE.iceSurface },
+    columnStyles: {
+      0: { cellWidth: 18, fontStyle: 'bold' },
+      1: { cellWidth: 21 },
+      2: { cellWidth: 32, fontStyle: 'bold' },
+      3: { cellWidth: 50 },
+      4: { cellWidth: 57 },
+    },
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.column.index === 0) {
+        const val = String(data.cell.raw || '');
+        data.cell.styles.textColor =
+          val === 'Inmediata'
+            ? PALETTE.crimson
+            : val === 'Alta'
+              ? PALETTE.orange
+              : val === 'Media'
+                ? PALETTE.amber
+                : PALETTE.sapphire;
+      }
+    },
+  });
+
+  applyRunningChrome(doc, `Bóveda de Activos (${stats.total})`, reportId, shortDate, marginL, contentW);
+  doc.save(safeFilename('Boveda_Activos_Ejecutivo', 'pdf'));
+}
+
+export async function exportVaultPortfolioExcel(
+  assets: ReconAssetRecord[],
+  scopeLabel?: string
+): Promise<void> {
+  const stats = buildVaultAnalytics(assets);
+
+  // Sheet 1: Resumen_Ejecutivo
+  const resumenSheet: ExcelRow[] = [
+    headerRow(['Indicador Consolidado de Bóveda EASM / TPRM', 'Valor']),
+    [{ value: 'Plataforma' }, { value: 'AetherRecon — EASM & TPRM' }],
+    [{ value: 'Alcance del Reporte' }, { value: safeCell(scopeLabel || 'Bóveda completa') }],
+    [{ value: 'Fecha de Generación' }, { value: new Date().toISOString() }],
+    [{ value: 'Total Activos Monitoreados' }, { value: stats.total }],
+    [{ value: 'Dominios / IPs' }, { value: `${stats.domainCount} dominios / ${stats.ipCount} IPs` }],
+    [{ value: 'Puntaje Promedio del Ecosistema (0-100)' }, { value: stats.avgScore }],
+    [{ value: 'Grado Consolidado' }, { value: stats.consolidatedGrade }],
+    ...stats.gradeDist.map((g) => [
+      { value: `Activos Grado ${g.grade}` },
+      { value: `${g.count} (${g.pct}%)` },
+    ]),
+    [{ value: 'Activos Grado D o F' }, { value: `${stats.lowGradeAssets.length} (${stats.lowGradePct}%)` }],
+    [{ value: 'Veredicto: Limpio / Sospechoso / Comprometido' }, { value: `${stats.cleanAssets.length} / ${stats.suspiciousAssets.length} / ${stats.compromisedAssets.length}` }],
+    [{ value: 'Puertos Abiertos Confirmados (Alto/Crítico)' }, { value: `${stats.totalOpenPorts} (${stats.totalCriticalOpenPorts} alto/crítico)` }],
+    [{ value: 'Puertos Filtrados / Cerrados (sin penalización)' }, { value: `${stats.totalFilteredPorts} filtrados / ${stats.totalClosedPorts} cerrados` }],
+    [{ value: 'CVEs Únicas Detectadas' }, { value: stats.aggregatedCves.length }],
+    [{ value: 'CVEs CISA KEV (Explotación Activa)' }, { value: stats.uniqueKevCount }],
+    [{ value: 'Activos con CISA KEV' }, { value: stats.assetsWithKevCount }],
+    [{ value: 'CVEs Compartidas (>=2 activos)' }, { value: stats.sharedCvesCount }],
+    [{ value: 'Subdominios / Riesgos de Takeover' }, { value: `${stats.totalSubdomains} / ${stats.totalTakeovers}` }],
+    [{ value: 'Empleados Expuestos en Dark Web / Brechas' }, { value: `${stats.totalDarkWebEmployees} / ${stats.totalBreaches}` }],
+    [{ value: 'IOCs Correlacionados Totales' }, { value: stats.totalIocs }],
+    ...stats.compliance.byFramework.map((f) => [
+      { value: `Cumplimiento ${f.fw} (%)` },
+      { value: f.totalControls > 0 ? f.avg : 'N/D' },
+    ]),
+  ];
+
+  // Sheet 2: Inventario_Activos
+  const inventarioSheet: ExcelRow[] = [
+    headerRow([
+      '#',
+      'Activo / Objetivo',
+      'Tipo',
+      'Etiqueta TPRM',
+      'IP Primaria',
+      'País',
+      'ISO',
+      'Ciudad',
+      'ASN',
+      'Organización / ISP',
+      'Puntaje',
+      'Grado',
+      'Veredicto',
+      'Puertos Abiertos',
+      'Puertos Filtrados',
+      'CVEs',
+      'CISA KEV',
+      'Subdominios',
+      'Takeovers',
+      'IOCs',
+      'HTTP Score',
+      'Observatory',
+      'DMARC',
+      'SPF',
+      'RPKI',
+      'DNSSEC',
+      'Dark Web Empleados',
+      'Brechas',
+      'Notas Analista',
+      'Último Análisis',
+    ]),
+    ...stats.rankedBestToWorst.map((a, idx) => {
+      const p = a.payload;
+      const filteredPorts = (p?.shodan?.ports || []).filter((pt) => pt.state === 'Filtrado').length;
+      const kevCount = (p?.cveIntel || []).filter((c) => c.inCisaKev).length;
+      return [
+        { value: idx + 1 },
+        { value: safeCell(a.target) },
+        { value: a.assetType.toUpperCase() },
+        { value: safeCell(a.ownershipTag) },
+        { value: safeCell(a.primaryIp || 'N/D') },
+        { value: safeCell(a.countryName || 'Desconocido') },
+        { value: safeCell(a.countryCode || 'N/D') },
+        { value: safeCell(p?.geo?.city || a.city || 'N/D') },
+        { value: safeCell(p?.geo?.asn || 'N/D') },
+        { value: safeCell(p?.geo?.org || a.org || 'N/D') },
+        { value: a.riskScore },
+        { value: safeCell(a.riskGrade) },
+        { value: safeCell(a.threatVerdict) },
+        { value: a.openPortsCount },
+        { value: filteredPorts },
+        { value: a.cveCount },
+        { value: kevCount },
+        { value: a.subdomainCount },
+        { value: a.takeoverRiskCount },
+        { value: a.iocCount },
+        { value: p?.httpSecurity?.reachable ? p.httpSecurity.score : 'N/D' },
+        { value: safeCell(p?.webObservatory?.grade || 'N/D') },
+        { value: safeCell(p?.dns?.emailSecurity?.dmarc?.policy || 'N/D') },
+        { value: safeCell(p?.dns?.emailSecurity?.spf?.policy || 'N/D') },
+        { value: safeCell(p?.advancedSignals?.rpkiStatus || 'N/D') },
+        { value: p?.rdap?.available ? (p.rdap.dnssecSigned ? 'SI' : 'NO') : 'N/D' },
+        { value: p?.darkWebIntel?.employeesCompromised || 0 },
+        { value: p?.breaches?.breachCount || 0 },
+        { value: safeCell(a.analystNotes || '') },
+        { value: safeCell(a.analyzedAt) },
+      ];
+    }),
+  ];
+
+  // Sheet 3: Matriz_10_Factores
+  const sampleFactors = assets.find((a) => (a.payload?.factors?.length ?? 0) > 0)?.payload?.factors || [];
+  const factorsSheet: ExcelRow[] = [
+    headerRow([
+      'Activo',
+      'Puntaje Global',
+      'Grado',
+      ...sampleFactors.map((f) => `${f.name} (${f.weight}%)`),
+    ]),
+    ...stats.rankedWorstFirst.map((a) => [
+      { value: safeCell(a.target) },
+      { value: a.riskScore },
+      { value: safeCell(a.riskGrade) },
+      ...sampleFactors.map((rf) => {
+        const found = a.payload?.factors?.find((x) => x.key === rf.key || x.id === rf.id);
+        return { value: found ? found.score : 'N/D' };
+      }),
+    ]),
+  ];
+
+  // Sheet 4: Vulnerabilidades_CVE
+  const cveRows: ExcelRow[] = [
+    headerRow(['CVE', 'CISA KEV', 'EPSS (%)', 'Ransomware', 'Fecha Límite KEV', 'Activos Afectados (#)', 'Listado de Activos', 'Descripción / Impacto']),
+    ...(stats.aggregatedCves.length
+      ? stats.aggregatedCves.map((c) => [
+          { value: safeCell(c.cveId) },
+          { value: c.inCisaKev ? 'SI' : 'NO' },
+          { value: c.maxEpss !== null ? Number((c.maxEpss * 100).toFixed(2)) : 'N/D' },
+          { value: safeCell(c.kevRansomware || 'N/D') },
+          { value: safeCell(c.kevDueDate || 'N/D') },
+          { value: c.affectedAssets.length },
+          { value: safeCell(c.affectedAssets.join(', ')) },
+          { value: safeCell(c.impactSummary) },
+        ])
+      : [[{ value: 'Sin CVEs detectadas' }, { value: 'NO' }, { value: 'N/D' }, { value: '' }, { value: '' }, { value: 0 }, { value: '' }, { value: '' }]]),
+  ];
+
+  // Sheet 5: Puertos_Verificados
+  const portsRows: ExcelRow[] = [
+    headerRow(['Activo', 'IP', 'Puerto', 'Servicio', 'Estado Verificado', 'Latencia (ms)', 'Riesgo', 'Banner', 'Fuente Verificación', 'Fecha Verificación']),
+  ];
+  for (const a of stats.rankedWorstFirst) {
+    for (const pt of a.payload?.shodan?.ports || []) {
+      portsRows.push([
+        { value: safeCell(a.target) },
+        { value: safeCell(a.primaryIp || 'N/D') },
+        { value: pt.port },
+        { value: safeCell(pt.service) },
+        { value: safeCell(pt.state || 'Abierto') },
+        { value: pt.latencyMs != null ? pt.latencyMs : 'N/D' },
+        { value: safeCell(pt.risk) },
+        { value: safeCell(pt.banner || '') },
+        { value: safeCell(pt.verificationSource || 'Shodan InternetDB') },
+        { value: safeCell(pt.verifiedAt || '') },
+      ]);
+    }
+  }
+  if (portsRows.length === 1) {
+    portsRows.push([{ value: 'Sin puertos detectados' }, { value: '' }, { value: 0 }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }]);
+  }
+
+  // Sheet 6: Hallazgos_Prevalentes
+  const issuesRows: ExcelRow[] = [
+    headerRow(['Hallazgo Sistémico', 'Severidad', 'Activos Afectados', '% del Portafolio', 'Ejemplos de Activos']),
+    ...(stats.prevalentIssues.length
+      ? stats.prevalentIssues.map((i) => [
+          { value: safeCell(i.label) },
+          { value: safeCell(i.severity) },
+          { value: i.count },
+          { value: `${i.pct}%` },
+          { value: safeCell(i.examples.join(', ')) },
+        ])
+      : [[{ value: 'Sin hallazgos sistémicos críticos' }, { value: 'Bajo' }, { value: 0 }, { value: '0%' }, { value: '' }]]),
+  ];
+
+  // Sheet 7: DarkWeb_y_IOCs
+  const iocRows: ExcelRow[] = [
+    headerRow(['Activo', 'Indicador / Tipo', 'Categoría', 'Severidad', 'País', 'Fuentes', 'Descripción']),
+  ];
+  for (const a of stats.rankedWorstFirst) {
+    const dw = a.payload?.darkWebIntel;
+    if (dw && (dw.employeesCompromised > 0 || dw.usersCompromised > 0)) {
+      iocRows.push([
+        { value: safeCell(a.target) },
+        { value: 'Dark Web / Infostealers' },
+        { value: 'Exposición Corporativa' },
+        { value: dw.employeesCompromised >= 10 ? 'Crítico' : 'Alto' },
+        { value: safeCell(a.countryCode || 'N/D') },
+        { value: 'Hudson Rock Cavalier' },
+        { value: safeCell(`${dw.employeesCompromised} empleado(s) y ${dw.usersCompromised} usuario(s) expuestos; ${dw.thirdPartyDomains} dominios de terceros (sin credenciales).`) },
+      ]);
+    }
+    for (const ioc of a.payload?.iocs || []) {
+      iocRows.push([
+        { value: safeCell(a.target) },
+        { value: safeCell(ioc.indicator) },
+        { value: safeCell(ioc.category) },
+        { value: safeCell(ioc.severity) },
+        { value: safeCell(ioc.countryCode || a.countryCode || 'N/D') },
+        { value: safeCell((ioc.sources || []).join(', ')) },
+        { value: safeCell(ioc.description) },
+      ]);
+    }
+  }
+  if (iocRows.length === 1) {
+    iocRows.push([{ value: 'Sin IOCs ni alertas Dark Web' }, { value: '' }, { value: '' }, { value: 'Info' }, { value: '' }, { value: '' }, { value: '' }]);
+  }
+
+  // Sheet 8: Cumplimiento_GRC
+  const compRows: ExcelRow[] = [
+    headerRow(['Activo', 'País', 'Marco Normativo', 'Control ID', 'Nombre del Control', 'Puntaje (%)', 'Estado', 'Brecha / Evidencia']),
+  ];
+  for (const a of stats.compliance.assetsWithComp) {
+    for (const c of a.payload?.compliance || []) {
+      compRows.push([
+        { value: safeCell(a.target) },
+        { value: safeCell(a.countryName || a.countryCode || 'N/D') },
+        { value: safeCell(c.framework) },
+        { value: safeCell(c.controlId) },
+        { value: safeCell(c.controlName) },
+        { value: c.score },
+        { value: safeCell(c.status) },
+        { value: safeCell(c.gapSummary) },
+      ]);
+    }
+  }
+  if (compRows.length === 1) {
+    compRows.push([{ value: 'Sin controles de cumplimiento cargados' }, { value: '' }, { value: '' }, { value: '' }, { value: '' }, { value: 0 }, { value: 'N/D' }, { value: '' }]);
+  }
+
+  await writeXlsxFile([
+    { sheet: 'Resumen_Ejecutivo', data: resumenSheet },
+    { sheet: 'Inventario_Activos', data: inventarioSheet },
+    { sheet: 'Matriz_10_Factores', data: factorsSheet },
+    { sheet: 'Vulnerabilidades_CVE', data: cveRows },
+    { sheet: 'Puertos_Verificados', data: portsRows },
+    { sheet: 'Hallazgos_Prevalentes', data: issuesRows },
+    { sheet: 'DarkWeb_y_IOCs', data: iocRows },
+    { sheet: 'Cumplimiento_GRC', data: compRows },
+  ]).toFile(safeFilename('Boveda_Activos_Ejecutivo', 'xlsx'));
+}
+
 // Re-export unused type guard helper for strict TS cleanliness if needed
 export type { SeverityLevel };

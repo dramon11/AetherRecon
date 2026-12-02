@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { RefreshCw, Search, Trash2 } from 'lucide-react';
+import { FileSpreadsheet, FileText, Loader2, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { OwnershipTag, ReconAssetRecord, RiskGrade } from '../../shared/types';
+import { api } from '../lib/api';
+import { exportVaultPortfolioExcel, exportVaultPortfolioPdf } from '../lib/exports';
 import { ScoreGauge, verdictTextClass } from './ScoreGauge';
 import { CountryFlag } from './CountryFlag';
 
@@ -25,6 +27,9 @@ export const VaultView: React.FC<VaultViewProps> = ({
   const [gradeFilter, setGradeFilter] = useState<'all' | RiskGrade>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [rescanningId, setRescanningId] = useState<string | null>(null);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -44,6 +49,54 @@ export const VaultView: React.FC<VaultViewProps> = ({
     });
   }, [assets, query, typeFilter, tagFilter, gradeFilter]);
 
+  const hasActiveFilters =
+    Boolean(query.trim()) || typeFilter !== 'all' || tagFilter !== 'all' || gradeFilter !== 'all';
+
+  const buildScopeLabel = (): string | undefined => {
+    if (!hasActiveFilters) return undefined;
+    const parts: string[] = [];
+    if (typeFilter !== 'all') parts.push(typeFilter === 'ip' ? 'Solo IPs' : 'Solo Dominios');
+    if (tagFilter !== 'all') parts.push(`Etiqueta: ${tagFilter}`);
+    if (gradeFilter !== 'all') parts.push(`Grado ${gradeFilter}`);
+    if (query.trim()) parts.push(`Búsqueda: "${query.trim()}"`);
+    return parts.join(' · ');
+  };
+
+  const fetchFullAssetsForExport = async (): Promise<ReconAssetRecord[]> => {
+    const res = await api.listAssets(true);
+    if (!hasActiveFilters) return res.assets;
+    const visibleIds = new Set(filtered.map((a) => a.id));
+    return res.assets.filter((a) => visibleIds.has(a.id));
+  };
+
+  const handleExportPdf = async () => {
+    if (filtered.length === 0 || exportingPdf) return;
+    setExportingPdf(true);
+    setExportError(null);
+    try {
+      const fullList = await fetchFullAssetsForExport();
+      await exportVaultPortfolioPdf(fullList, buildScopeLabel());
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'No se pudo generar el informe PDF.');
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    if (filtered.length === 0 || exportingExcel) return;
+    setExportingExcel(true);
+    setExportError(null);
+    try {
+      const fullList = await fetchFullAssetsForExport();
+      await exportVaultPortfolioExcel(fullList, buildScopeLabel());
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'No se pudo generar el informe Excel.');
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
   const handleRescan = async (asset: ReconAssetRecord) => {
     setRescanningId(asset.id);
     try {
@@ -55,14 +108,65 @@ export const VaultView: React.FC<VaultViewProps> = ({
 
   return (
     <div className="space-y-6">
-      <div className="border-b border-slate-200 dark:border-slate-800 pb-5">
-        <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
-          Bóveda de Activos
-        </h1>
-        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Busca por IP, dominio, país, organización o notas del analista. Re-escanea o elimina activos almacenados en la bóveda.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
+            Bóveda de Activos
+          </h1>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            Busca por IP, dominio, país, organización o notas del analista. Genera informes ejecutivos consolidados en PDF y Excel.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleExportPdf}
+            disabled={exportingPdf || exportingExcel || filtered.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+            title={
+              hasActiveFilters
+                ? `Exportar informe ejecutivo PDF de ${filtered.length} activo(s) filtrado(s)`
+                : `Exportar informe ejecutivo PDF de todos los activos (${assets.length})`
+            }
+          >
+            {exportingPdf ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FileText className="h-3.5 w-3.5" />
+            )}
+            {exportingPdf ? 'Generando PDF...' : `Informe PDF (${filtered.length})`}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            disabled={exportingExcel || exportingPdf || filtered.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+            title={
+              hasActiveFilters
+                ? `Exportar libro Excel de ${filtered.length} activo(s) filtrado(s)`
+                : `Exportar libro Excel completo de todos los activos (${assets.length})`
+            }
+          >
+            {exportingExcel ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            )}
+            {exportingExcel ? 'Generando Excel...' : `Informe Excel (${filtered.length})`}
+          </button>
+        </div>
       </div>
+
+      {exportError && (
+        <p
+          role="alert"
+          className="rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          {exportError}
+        </p>
+      )}
 
       {/* Filters Toolbar */}
       <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
