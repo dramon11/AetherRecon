@@ -2,6 +2,7 @@ import type {
   AuditLogEntry,
   AuthUser,
   OwnershipTag,
+  PortExposure,
   ReconAssetRecord,
   ReconPayload,
   UserRole,
@@ -949,11 +950,15 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         }>();
 
       let previousGeo: ReconPayload['geo'] | null = null;
+      let previousPorts: PortExposure[] = [];
       if (existing) {
         try {
           const prevPayload = JSON.parse(existing.payload_json) as ReconPayload;
           if (prevPayload?.geo && prevPayload.geo.countryCode) {
             previousGeo = prevPayload.geo;
+          }
+          if (Array.isArray(prevPayload?.shodan?.ports) && prevPayload.shodan.ports.length > 0) {
+            previousPorts = prevPayload.shodan.ports;
           }
         } catch {
           // ignore malformed previous payload
@@ -980,6 +985,7 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       const payload = await runFullReconScan(validated.target, validated.assetType, env, {
         primaryIp: existing?.primary_ip || undefined,
         geo: previousGeo,
+        ports: previousPorts,
       });
       const now = new Date().toISOString();
 

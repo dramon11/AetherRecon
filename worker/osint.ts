@@ -828,7 +828,8 @@ export async function verifyAssetPortsLive(
   existingPorts: PortExposure[],
   env?: WorkerEnv,
   hostname?: string,
-  extraPorts: number[] = []
+  extraPorts: number[] = [],
+  shodanKnownPorts?: number[]
 ): Promise<{ ports: PortExposure[]; verifiedAt: string }> {
   const verifiedAt = new Date().toISOString();
   if (!isValidIpv4(ip) || isPrivateOrReservedIpv4(ip)) {
@@ -837,10 +838,22 @@ export async function verifyAssetPortsLive(
 
   const candidatePorts = new Set<number>();
   const shodanPortSet = new Set<number>();
+
+  if (Array.isArray(shodanKnownPorts)) {
+    for (const p of shodanKnownPorts) {
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+        candidatePorts.add(p);
+        shodanPortSet.add(p);
+      }
+    }
+  }
+
   for (const p of existingPorts) {
     if (Number.isInteger(p.port) && p.port >= 1 && p.port <= 65535) {
       candidatePorts.add(p.port);
-      shodanPortSet.add(p.port);
+      if (!Array.isArray(shodanKnownPorts)) {
+        shodanPortSet.add(p.port);
+      }
     }
   }
   for (const ep of extraPorts) {
@@ -849,16 +862,16 @@ export async function verifyAssetPortsLive(
     }
   }
 
-  // If no ports exist yet on the asset, probe common enterprise ports
-  if (candidatePorts.size === 0) {
-    for (const p of FALLBACK_ACTIVE_PROBE_PORTS) candidatePorts.add(p);
-  }
-
   const nmapMap = await fetchHackerTargetNmap(ip, env);
   for (const [port, entry] of nmapMap.entries()) {
     if (entry.state === 'Abierto' || entry.state === 'Filtrado') {
       candidatePorts.add(port);
     }
+  }
+
+  // If neither Shodan, existing ports, extra ports, nor Nmap yielded candidates, probe common enterprise ports
+  if (candidatePorts.size === 0) {
+    for (const p of FALLBACK_ACTIVE_PROBE_PORTS) candidatePorts.add(p);
   }
 
   const portsToProcess = Array.from(candidatePorts).sort((a, b) => a - b).slice(0, 48);
@@ -874,10 +887,20 @@ export async function verifyAssetPortsLive(
   return { ports, verifiedAt };
 }
 
-async function fetchShodanInternetDb(ip: string, env?: WorkerEnv, hostname?: string): Promise<ShodanInfo> {
-  const fallback: ShodanInfo = {
+interface ShodanPassiveMetadata {
+  ip: string;
+  rawPorts: number[];
+  hostnames: string[];
+  tags: string[];
+  cpes: string[];
+  vulns: string[];
+  available: boolean;
+}
+
+async function fetchShodanInternetDbPassive(ip: string, env?: WorkerEnv): Promise<ShodanPassiveMetadata> {
+  const fallback: ShodanPassiveMetadata = {
     ip,
-    ports: [],
+    rawPorts: [],
     hostnames: [],
     tags: [],
     cpes: [],
@@ -888,77 +911,35 @@ async function fetchShodanInternetDb(ip: string, env?: WorkerEnv, hostname?: str
 
   const cfg = env ? await getProviderById(env, 'shodan_internetdb') : null;
   const shodanEnabled = !cfg || cfg.enabled;
+  if (!shodanEnabled) return fallback;
+
   const url = cfg
     ? buildProviderUrl(cfg.endpointTemplate, { ip })
     : `https://internetdb.shodan.io/${encodeURIComponent(ip)}`;
 
-  // Run passive Shodan InternetDB and alternative Nmap scanner in parallel
-  const [shodanData, nmapMap] = await Promise.all([
-    (async () => {
-      if (!shodanEnabled) return null;
-      try {
-        const res = await fetchWithTimeout(url, {}, cfg?.timeoutMs || 6000);
-        if (!res.ok) return null;
-        return (await res.json()) as {
-          ports?: number[];
-          hostnames?: string[];
-          tags?: string[];
-          cpes?: string[];
-          vulns?: string[];
-        };
-      } catch {
-        return null;
-      }
-    })(),
-    fetchHackerTargetNmap(ip, env),
-  ]);
-
-  const shodanPortSet = new Set<number>(
-    (shodanData?.ports || []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
-  );
-
-  // Union of Shodan InternetDB ports + Nmap discovered open/filtered ports
-  const candidatePorts = new Set<number>(shodanPortSet);
-  for (const [port, entry] of nmapMap.entries()) {
-    if (entry.state === 'Abierto' || entry.state === 'Filtrado') {
-      candidatePorts.add(port);
-    }
+  try {
+    const res = await fetchWithTimeout(url, {}, cfg?.timeoutMs || 6000);
+    if (!res.ok) return fallback;
+    const shodanData = (await res.json()) as {
+      ports?: number[];
+      hostnames?: string[];
+      tags?: string[];
+      cpes?: string[];
+      vulns?: string[];
+    };
+    const rawPorts = (shodanData?.ports || []).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+    return {
+      ip,
+      rawPorts,
+      hostnames: shodanData?.hostnames || [],
+      tags: shodanData?.tags || [],
+      cpes: shodanData?.cpes || [],
+      vulns: (shodanData?.vulns || []).filter((v) => CVE_REGEX.test(v)),
+      available: true,
+    };
+  } catch {
+    return fallback;
   }
-
-  // Fallback active discovery when neither Shodan nor Nmap returned any port data
-  const probeMap = new Map<number, ProbeOutcome>();
-  if (candidatePorts.size === 0) {
-    await runWithConcurrency(FALLBACK_ACTIVE_PROBE_PORTS, 5, async (port) => {
-      const outcome = await probeSinglePortComprehensive(ip, port, hostname, 1900);
-      if (outcome.state === 'Abierto') {
-        candidatePorts.add(port);
-        probeMap.set(port, outcome);
-      }
-    });
-  }
-
-  // Actively verify ALL discovered ports (up to 40) with concurrency 5 to distinguish Abierto vs Filtrado vs Cerrado
-  const portsToProcess = Array.from(candidatePorts).sort((a, b) => a - b);
-  const toProbeNow = portsToProcess.slice(0, 40);
-
-  await runWithConcurrency(toProbeNow, 5, async (port) => {
-    if (probeMap.has(port)) return;
-    const outcome = await probeSinglePortComprehensive(ip, port, hostname, 2300);
-    probeMap.set(port, outcome);
-  });
-
-  const verifiedAt = new Date().toISOString();
-  const ports = buildVerifiedPortsList(portsToProcess, shodanPortSet, nmapMap, probeMap, verifiedAt);
-
-  return {
-    ip,
-    ports,
-    hostnames: shodanData?.hostnames || [],
-    tags: shodanData?.tags || [],
-    cpes: shodanData?.cpes || [],
-    vulns: (shodanData?.vulns || []).filter((v) => CVE_REGEX.test(v)),
-    available: Boolean(shodanData) || nmapMap.size > 0 || ports.length > 0,
-  };
 }
 
 async function fetchDnsAndEmail(domain: string, env?: WorkerEnv): Promise<DnsInfo> {
@@ -2285,7 +2266,7 @@ export async function runFullReconScan(
   target: string,
   assetType: AssetType,
   env: WorkerEnv,
-  previousContext?: { primaryIp?: string; geo?: GeoAsnInfo | null }
+  previousContext?: { primaryIp?: string; geo?: GeoAsnInfo | null; ports?: PortExposure[] }
 ): Promise<ReconPayload> {
   const analyzedAt = new Date().toISOString();
 
@@ -2322,8 +2303,8 @@ export async function runFullReconScan(
     primaryIp = publicIp || '';
   }
 
-  // Load threat feed cache & run parallel OSINT queries (including HTTP Security, RDAP, Hudson Rock Dark Web & Mozilla Observatory)
-  const [feedIndex, geo, shodan, dnsbl, breaches, externalApis, httpSecurity, rdap, darkWebIntel, webObservatory] = await Promise.all([
+  // Load threat feed cache & run parallel passive OSINT queries (live port probing runs in isolation afterwards)
+  const [feedIndex, geo, shodanPassive, dnsbl, breaches, externalApis, httpSecurity, rdap, darkWebIntel, webObservatory] = await Promise.all([
     getThreatFeedIndex(env, true),
     primaryIp ? fetchGeoAsn(primaryIp, env) : Promise.resolve<GeoAsnInfo>({
       ip: '',
@@ -2339,9 +2320,9 @@ export async function runFullReconScan(
       longitude: null,
       source: 'fallback',
     }),
-    primaryIp ? fetchShodanInternetDb(primaryIp, env, assetType === 'domain' ? target : undefined) : Promise.resolve<ShodanInfo>({
+    primaryIp ? fetchShodanInternetDbPassive(primaryIp, env) : Promise.resolve<ShodanPassiveMetadata>({
       ip: '',
-      ports: [],
+      rawPorts: [],
       hostnames: [],
       tags: [],
       cpes: [],
@@ -2362,13 +2343,13 @@ export async function runFullReconScan(
     (async () => {
       if (assetType === 'domain') {
         const ipReverseMap = primaryIp
-          ? await fetchIpReverseHostnames(primaryIp, shodan.hostnames, env)
+          ? await fetchIpReverseHostnames(primaryIp, shodanPassive.hostnames, env)
           : new Map<string, SubdomainEntry['source']>();
         return fetchSubdomainsAndSslForDomain(target, ipReverseMap, primaryIp || undefined, env);
       }
-      return fetchSubdomainsAndSslForIp(primaryIp, shodan.hostnames, env);
+      return fetchSubdomainsAndSslForIp(primaryIp, shodanPassive.hostnames, env);
     })(),
-    enrichCvesWithKevAndEpss(shodan.vulns, env),
+    enrichCvesWithKevAndEpss(shodanPassive.vulns, env),
   ]);
 
   // Correlate against Lumu feeds + external APIs
@@ -2455,7 +2436,7 @@ export async function runFullReconScan(
   }
 
   // Add CVE IOCs from Shodan InternetDB
-  for (const cve of shodan.vulns) {
+  for (const cve of shodanPassive.vulns) {
     iocs.push({
       id: `ioc-cve-${cve}`,
       indicator: cve,
@@ -2534,6 +2515,39 @@ export async function runFullReconScan(
       ioc.flag = geo.flag;
     }
   }
+
+  // Run dedicated live port verification in isolation (exact same verification engine as "Verificar puertos ahora")
+  // after all other OSINT HTTP fetches have finished so socket pools are never contended.
+  const previousSameIpPorts =
+    primaryIp &&
+    Array.isArray(previousContext?.ports) &&
+    previousContext.ports.length > 0 &&
+    (!previousContext.primaryIp || previousContext.primaryIp === primaryIp)
+      ? previousContext.ports
+      : [];
+
+  let verifiedPorts: PortExposure[] = [];
+  if (primaryIp && isValidIpv4(primaryIp) && !isPrivateOrReservedIpv4(primaryIp)) {
+    const liveVerification = await verifyAssetPortsLive(
+      primaryIp,
+      previousSameIpPorts,
+      env,
+      assetType === 'domain' ? target : undefined,
+      [],
+      shodanPassive.rawPorts
+    );
+    verifiedPorts = liveVerification.ports;
+  }
+
+  const shodan: ShodanInfo = {
+    ip: primaryIp,
+    ports: verifiedPorts,
+    hostnames: shodanPassive.hostnames,
+    tags: shodanPassive.tags,
+    cpes: shodanPassive.cpes,
+    vulns: shodanPassive.vulns,
+    available: shodanPassive.available || verifiedPorts.length > 0,
+  };
 
   const { factors, riskScore, riskGrade, threatVerdict } = calculateTenFactorScore({
     assetType,
